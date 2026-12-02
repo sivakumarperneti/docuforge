@@ -58,6 +58,8 @@
         <input id="fileIn" type="file" accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg" hidden />
         <div class="row" style="margin-top:14px">
           <button id="toPdfBtn" disabled>Download PDF</button>
+          <button id="toDocxBtn" disabled>Export .DOCX</button>
+          <button id="toDocBtn" disabled>Export .DOC</button>
           <button id="toTxtBtn" disabled>Export .TXT</button>
           <button id="ocrBtn" disabled>Run OCR to PDF</button>
           <button id="openEditBtn" class="on" disabled>Open Editor →</button>
@@ -106,6 +108,8 @@
     };
 
     const sanitizePdfText = s => (s || "").replace(/[^\x20-\x7E]/g, " ");
+    const xmlEsc = s => (s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+    const toHex2 = n => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0").toUpperCase();
 
     function parseCssColor(str) {
       if (!str) return null;
@@ -143,6 +147,13 @@
       return StandardFonts.Helvetica;
     }
 
+    function wordFontName(familyHint) {
+      const f = (familyHint || "").toLowerCase();
+      if (f.includes("times") || f.includes("georgia") || (f.includes("serif") && !f.includes("sans"))) return "Times New Roman";
+      if (f.includes("courier") || f.includes("mono") || f.includes("consolas")) return "Courier New";
+      return "Calibri";
+    }
+
     async function extractDocxParagraphSpacing(buf) {
       const list = [];
       if (!window.JSZip) return list;
@@ -151,20 +162,17 @@
         const xmlStr = await zip.file("word/document.xml")?.async("string");
         if (!xmlStr) return list;
         const xmlDoc = new DOMParser().parseFromString(xmlStr, "application/xml");
-        const pNodes = [...xmlDoc.getElementsByTagNameNS("*", "p")];
-        for (const p of pNodes) {
+        for (const p of [...xmlDoc.getElementsByTagNameNS("*", "p")]) {
           const text = [...p.getElementsByTagNameNS("*", "t")].map(t => t.textContent || "").join("").trim();
           const spEl = p.getElementsByTagNameNS("*", "spacing")[0];
           const beforePt = spEl?.getAttribute("w:before") ? parseFloat(spEl.getAttribute("w:before")) / 20 : 0;
           const afterPt = spEl?.getAttribute("w:after") ? parseFloat(spEl.getAttribute("w:after")) / 20 : 6;
           const lineTwips = spEl?.getAttribute("w:line") ? parseFloat(spEl.getAttribute("w:line")) : null;
           const lineRule = spEl?.getAttribute("w:lineRule") || "auto";
-          let lineHeightPt = null;
-          if (lineTwips && (lineRule === "exact" || lineRule === "atLeast")) lineHeightPt = lineTwips / 20;
+          const lineHeightPt = (lineTwips && (lineRule === "exact" || lineRule === "atLeast")) ? lineTwips / 20 : null;
           const numPr = p.getElementsByTagNameNS("*", "numPr")[0];
           const ilvl = numPr?.getElementsByTagNameNS("*", "ilvl")[0]?.getAttribute("w:val");
-          const isNum = !!numPr;
-          if (text.length || beforePt || afterPt) list.push({ text, beforePt, afterPt, lineHeightPt, isNum, ilvl: ilvl ? +ilvl : 0 });
+          if (text.length || beforePt || afterPt) list.push({ text, beforePt, afterPt, lineHeightPt, isNum: !!numPr, ilvl: ilvl ? +ilvl : 0 });
         }
       } catch (_) {}
       return list;
@@ -313,6 +321,203 @@
       }));
     }
 
+    // --- PDF TO WORD (.DOCX & .DOC) EXTRACTION WITH FORMATTING, SPACING, BULLETS & COLORS ---
+    function samplePixelHex(ctx, x, y, w, h) {
+      try {
+        const sx = Math.max(0, Math.min(ctx.canvas.width - 1, Math.round(x + Math.min(w, 6))));
+        const sy = Math.max(0, Math.min(ctx.canvas.height - 1, Math.round(y + h * 0.55)));
+        const d = ctx.getImageData(sx, sy, 3, 3).data;
+        let r=0, g=0, b=0, n=0;
+        for (let i=0; i<d.length; i+=4) {
+          // Prefer darker/colored ink pixels over white background
+          const lum = d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114;
+          if (lum < 235) { r+=d[i]; g+=d[i+1]; b+=d[i+2]; n++; }
+        }
+        if (n > 0) return toHex2(r/n) + toHex2(g/n) + toHex2(b/n);
+      } catch (_) {}
+      return "141824";
+    }
+
+    async function pdfToWordParagraphs(pdfBytes) {
+      const pdf = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
+      const outParas = [];
+      const tempCvs = document.createElement("canvas");
+      const tempCtx = tempCvs.getContext("2d", { willReadFrequently: true });
+
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const vp = page.getViewport({ scale: 1.5 });
+        tempCvs.width = vp.width;
+        tempCvs.height = vp.height;
+        await page.render({ canvasContext: tempCtx, viewport: vp }).promise;
+
+        const tc = await page.getTextContent();
+        const items = [];
+        for (const it of tc.items) {
+          if (!it.str || !it.str.trim()) continue;
+          const tx = pdfjsLib.Util.transform(vp.transform, it.transform);
+          const fhPx = Math.hypot(tx[2], tx[3]) || 12;
+          const fontPt = Math.max(7, Math.min(36, Math.round((fhPx / 1.5) * 10) / 10));
+          const xPx = tx[4];
+          const yPx = tx[5] - fhPx;
+          const wPx = Math.max(8, it.width * vp.scale);
+          const fn = (it.fontName || "").toLowerCase();
+          const bold = fn.includes("bold") || fn.includes("black") || fn.includes("heavy") || fn.includes("semibold") || fn.includes("demi");
+          const italic = fn.includes("italic") || fn.includes("oblique") || fn.includes("slant");
+          const colorHex = samplePixelHex(tempCtx, xPx, yPx, wPx, fhPx);
+          items.push({ str: it.str, xPx, yPx, wPx, fhPx, fontPt, bold, italic, family: wordFontName(fn), colorHex });
+        }
+
+        // Group into horizontal lines by yPx proximity
+        items.sort((a, b) => a.yPx - b.yPx || a.xPx - b.xPx);
+        const lines = [];
+        for (const it of items) {
+          const lastLine = lines[lines.length - 1];
+          const tol = Math.max(4, (lastLine?.fhPx || it.fhPx) * 0.45);
+          if (lastLine && Math.abs(it.yPx - lastLine.yPx) <= tol) {
+            lastLine.items.push(it);
+            lastLine.fhPx = Math.max(lastLine.fhPx, it.fhPx);
+          } else {
+            lines.push({ yPx: it.yPx, fhPx: it.fhPx, items: [it] });
+          }
+        }
+
+        for (let i = 0; i < lines.length; i++) {
+          const ln = lines[i];
+          ln.items.sort((a, b) => a.xPx - b.xPx);
+          // Join adjacent items with space if gap is noticeable
+          const runs = [];
+          for (let j = 0; j < ln.items.length; j++) {
+            const cur = ln.items[j];
+            const prev = ln.items[j - 1];
+            let txt = cur.str;
+            if (prev) {
+              const gapPx = cur.xPx - (prev.xPx + prev.wPx);
+              if (gapPx > cur.fhPx * 0.22 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) {
+                txt = " " + txt;
+              }
+            }
+            const lastR = runs[runs.length - 1];
+            if (lastR && lastR.bold===cur.bold && lastR.italic===cur.italic && lastR.fontPt===cur.fontPt && lastR.family===cur.family && lastR.colorHex===cur.colorHex) {
+              lastR.text += txt;
+            } else {
+              runs.push({ text: txt, bold: cur.bold, italic: cur.italic, fontPt: cur.fontPt, family: cur.family, colorHex: cur.colorHex });
+            }
+          }
+
+          const fullLineText = runs.map(r => r.text).join("").trim();
+          const bulletMatch = fullLineText.match(/^([•◦▪●▸\-*]|(\d+\.))\s+(.*)$/);
+          let isBullet = false, isOrdered = false, indentTwips = 0;
+          if (bulletMatch) {
+            isBullet = true;
+            isOrdered = /^\d+\.$/.test(bulletMatch[1]);
+            indentTwips = 360 + Math.max(0, Math.round((ln.items[0].xPx - 60) / 24)) * 360;
+            // Strip leading marker from first run so Word list/indent handles it cleanly
+            const markerLen = fullLineText.length - bulletMatch[3].length;
+            let rem = markerLen;
+            for (const r of runs) {
+              if (rem <= 0) break;
+              if (r.text.length <= rem) { rem -= r.text.length; r.text = ""; }
+              else { r.text = r.text.slice(rem); rem = 0; }
+            }
+          }
+
+          // Compute line and paragraph spacing in points (scale 1.5 -> divide by 1.5)
+          const nextLine = lines[i + 1];
+          const prevLine = lines[i - 1];
+          const lineStepPt = nextLine ? Math.max(8, ((nextLine.yPx - ln.yPx) / 1.5)) : Math.max(12, (ln.fhPx / 1.5) * 1.25);
+          const prevStepPt = prevLine ? ((ln.yPx - prevLine.yPx) / 1.5) : 0;
+          const isNewPara = !prevLine || prevStepPt > (ln.fhPx / 1.5) * 1.65 || isBullet;
+          const beforePt = i === 0 && p > 1 ? 12 : (isNewPara && prevStepPt > (ln.fhPx / 1.5) * 1.5 ? Math.min(24, Math.max(6, Math.round(prevStepPt - (ln.fhPx / 1.5) * 1.2))) : 0);
+          const afterPt = isNewPara ? 6 : 2;
+
+          outParas.push({
+            runs: runs.filter(r => r.text.length > 0),
+            isBullet, isOrdered, indentTwips,
+            beforeTwips: Math.round(beforePt * 20),
+            afterTwips: Math.round(afterPt * 20),
+            lineTwips: Math.round(lineStepPt * 20)
+          });
+        }
+      }
+      return outParas;
+    }
+
+    async function pdfToDocxBytes(pdfBytes) {
+      const paras = await pdfToWordParagraphs(pdfBytes);
+      const bodyXml = paras.map(p => {
+        const pPrParts = [
+          `<w:spacing w:before="${p.beforeTwips}" w:after="${p.afterTwips}" w:line="${p.lineTwips}" w:lineRule="auto"/>`
+        ];
+        if (p.isBullet) {
+          pPrParts.push(`<w:ind w:left="${p.indentTwips}" w:hanging="240"/>`);
+        }
+        const pPr = `<w:pPr>${pPrParts.join("")}</w:pPr>`;
+        const runsXml = p.runs.map((r, idx) => {
+          const prefix = (idx === 0 && p.isBullet) ? (p.isOrdered ? "• " : "• ") : "";
+          const halfPts = Math.round((r.fontPt || 11) * 2);
+          const rPr = [
+            `<w:rFonts w:ascii="${xmlEsc(r.family)}" w:hAnsi="${xmlEsc(r.family)}"/>`,
+            r.bold ? `<w:b/>` : "",
+            r.italic ? `<w:i/>` : "",
+            `<w:color w:val="${r.colorHex || "141824"}"/>`,
+            `<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`
+          ].filter(Boolean).join("");
+          return `<w:r><w:rPr>${rPr}</w:rPr><w:t xml:space="preserve">${xmlEsc(prefix + r.text)}</w:t></w:r>`;
+        }).join("");
+        return `<w:p>${pPr}${runsXml}</w:p>`;
+      }).join("");
+
+      const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>${bodyXml}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr></w:body>
+</w:document>`;
+
+      const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+
+      const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+
+      const zip = new JSZip();
+      zip.file("[Content_Types].xml", contentTypesXml);
+      zip.file("_rels/.rels", relsXml);
+      zip.file("word/document.xml", documentXml);
+      return await zip.generateAsync({ type: "uint8array" });
+    }
+
+    async function pdfToDocHtmlBytes(pdfBytes) {
+      const paras = await pdfToWordParagraphs(pdfBytes);
+      const htmlParas = paras.map(p => {
+        const marginTop = (p.beforeTwips / 20).toFixed(1);
+        const marginBottom = (p.afterTwips / 20).toFixed(1);
+        const lineHeight = (p.lineTwips / 20).toFixed(1);
+        const padLeft = p.isBullet ? (p.indentTwips / 20).toFixed(1) : "0";
+        const spans = p.runs.map((r, idx) => {
+          const lead = (idx === 0 && p.isBullet) ? "• " : "";
+          const style = [
+            `font-family:'${xmlEsc(r.family)}',sans-serif`,
+            `font-size:${r.fontPt}pt`,
+            `color:#${r.colorHex || "141824"}`,
+            r.bold ? "font-weight:bold" : "",
+            r.italic ? "font-style:italic" : ""
+          ].filter(Boolean).join(";");
+          return `<span style="${style}">${xmlEsc(lead + r.text)}</span>`;
+        }).join("");
+        return `<p style="margin:${marginTop}pt 0 ${marginBottom}pt ${padLeft}pt;line-height:${lineHeight}pt;">${spans}</p>`;
+      }).join("\n");
+
+      const docHtml = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+<head><meta charset="utf-8"/></head><body>${htmlParas}</body></html>`;
+      return new TextEncoder().encode(docHtml);
+    }
+
     async function imgToPdf(file) {
       const { PDFDocument } = PDFLib;
       const d = await PDFDocument.create(), b = new Uint8Array(await file.arrayBuffer());
@@ -328,7 +533,7 @@
       $("undoBtn").disabled=true; $("saveBtn").disabled=true; $("delSelBtn").disabled=true;
       $("fname").textContent = `${file.name} (${Math.round(file.size/1024)} KB)`;
       const n = file.name.toLowerCase();
-      $("toPdfBtn").disabled=false; $("toTxtBtn").disabled=false;
+      $("toPdfBtn").disabled=false; $("toDocxBtn").disabled=false; $("toDocBtn").disabled=false; $("toTxtBtn").disabled=false;
       $("ocrBtn").disabled = !/\.(png|jpg|jpeg|pdf)$/.test(n);
       if (n.endsWith(".pdf")) S.bytes = new Uint8Array(await file.arrayBuffer());
       else if (/\.(png|jpg|jpeg)$/.test(n)) S.bytes = await imgToPdf(file);
@@ -423,7 +628,6 @@
         const a=vp.convertToPdfPoint(l,t+h), b=vp.convertToPdfPoint(l+w,t);
         const ptX=Math.min(a[0],b[0]), ptY=Math.min(a[1],b[1]), ptW=Math.max(16,Math.abs(b[0]-a[0])), ptH=Math.max(10,Math.abs(b[1]-a[1]));
 
-        // Skip hitbox if already erased so blank areas don't trigger accidental actions
         const isErased = pageEdits.some(e => e.type==="er" &&
           Math.abs(e.ptX - ptX) < 4 && Math.abs(e.ptY - ptY) < 4 && Math.abs(e.ptW - ptW) < 8);
         if (isErased) continue;
@@ -489,6 +693,24 @@
 
     $("fileIn").addEventListener("change",e=>loadFile(e.target.files[0]));
     $("toPdfBtn").addEventListener("click",()=>dl(S.bytes,(S.file?.name||"doc").replace(/\.[^.]+$/,"")+".pdf"));
+    $("toDocxBtn").addEventListener("click",async()=>{
+      if (!S.bytes) return;
+      $("status").textContent = "Converting PDF to .DOCX...";
+      const outName = (S.file?.name||"doc").replace(/\.[^.]+$/,"")+".docx";
+      const bytes = await pdfToDocxBytes(S.bytes);
+      dl(bytes, outName, "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      $("status").textContent = `Exported ${outName}`;
+      toast(`Downloaded ${outName}`);
+    });
+    $("toDocBtn").addEventListener("click",async()=>{
+      if (!S.bytes) return;
+      $("status").textContent = "Converting PDF to .DOC...";
+      const outName = (S.file?.name||"doc").replace(/\.[^.]+$/,"")+".doc";
+      const bytes = await pdfToDocHtmlBytes(S.bytes);
+      dl(bytes, outName, "application/msword");
+      $("status").textContent = `Exported ${outName}`;
+      toast(`Downloaded ${outName}`);
+    });
     $("toTxtBtn").addEventListener("click",async()=>{
       const pdf=await pdfjsLib.getDocument({data:S.bytes.slice()}).promise; let out="";
       for(let i=1;i<=pdf.numPages;i++){ const p=await pdf.getPage(i), c=await p.getTextContent(); out+=c.items.map(x=>x.str).join(" ")+"\n\n"; }
