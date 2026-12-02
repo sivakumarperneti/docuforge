@@ -7,7 +7,6 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
   <style>
     :root { --bg:#0b1020; --card:#141c30; --bdr:rgba(255,255,255,.14); --tx:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; }
@@ -30,7 +29,7 @@
     #box{position:absolute;border:2px dashed #ef4444;background:rgba(239,68,68,.15);display:none;pointer-events:none;z-index:20}
     .sp{position:absolute;cursor:pointer;border:1px dashed transparent}
     .sp:hover{border-color:var(--acc);background:rgba(56,189,248,.12)}
-    .ed{position:absolute;z-index:30;padding:3px 6px;border:2px solid var(--acc);border-radius:5px;background:#fff;color:#0f172a;min-width:120px}
+    .ed{position:absolute;z-index:30;padding:2px 6px;border:2px solid var(--acc);border-radius:5px;background:#fff;color:#0f172a;min-width:120px}
     #toast{position:fixed;bottom:16px;right:16px;background:var(--card);border:1px solid var(--acc);padding:9px 14px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none}
     #toast.on{opacity:1}
   </style>
@@ -94,38 +93,176 @@
     const show = v => { $("convView").classList.toggle("on",v==="c"); $("editView").classList.toggle("on",v==="e"); $("vConv").classList.toggle("on",v==="c"); $("vEdit").classList.toggle("on",v==="e"); };
     const setTool = t => { S.tool=t; ["tEdit","tErase","tAdd"].forEach(id=>$(id).classList.remove("on")); $({edit:"tEdit",erase:"tErase",add:"tAdd"}[t]).classList.add("on"); $("layer").classList.toggle("erase",t==="erase"); };
 
-    async function extractDocText(file) {
-      const n = file.name.toLowerCase();
-      const buf = await file.arrayBuffer();
-      if (n.endsWith(".docx") && window.mammoth) {
-        const res = await mammoth.extractRawText({ arrayBuffer: buf });
-        return res.value || "";
+    const sanitizePdfText = s => (s || "").replace(/[^\x20-\x7E]/g, " ");
+
+    function parseCssColor(str) {
+      if (!str) return null;
+      const hex = str.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+      if (hex) {
+        let h = hex[1];
+        if (h.length === 3) h = h.split("").map(c => c + c).join("");
+        return [parseInt(h.slice(0,2),16)/255, parseInt(h.slice(2,4),16)/255, parseInt(h.slice(4,6),16)/255];
       }
-      const raw = new TextDecoder("utf-8", { fatal: false }).decode(buf);
-      const xmlMatches = [...raw.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)].map(m => m[1]);
-      if (xmlMatches.length) return xmlMatches.join(" ");
-      return raw.replace(/<[^>]+>/g, " ").replace(/[^\x20-\x7E\r\n]/g, " ").replace(/\s{3,}/g, "\n");
+      const rgbm = str.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+      if (rgbm) return [+rgbm[1]/255, +rgbm[2]/255, +rgbm[3]/255];
+      return null;
     }
 
-    async function textToPdf(txt) {
-      const { PDFDocument, StandardFonts, rgb } = PDFLib;
-      const d = await PDFDocument.create(), f = await d.embedFont(StandardFonts.Helvetica);
-      let p = d.addPage([595,842]), y = 790;
-      for (const ln of (txt||"").replace(/[^\x20-\x7E\r\n]/g," ").split(/\r?\n/)) {
-        for (const ch of (ln.match(/.{1,85}(\s|$)/g)||[""])) {
-          if (y<50){ p=d.addPage([595,842]); y=790; }
-          p.drawText(ch.trimEnd(),{x:45,y,size:11,font:f,color:rgb(.1,.12,.16)}); y-=18;
+    function pickStandardFont(familyHint, bold, italic) {
+      const { StandardFonts } = PDFLib;
+      const fam = (familyHint || "").toLowerCase();
+      const serif = fam.includes("times") || fam.includes("georgia") || fam.includes("serif") && !fam.includes("sans");
+      const mono = fam.includes("courier") || fam.includes("mono") || fam.includes("consolas");
+      if (mono) {
+        if (bold && italic) return StandardFonts.CourierBoldOblique;
+        if (bold) return StandardFonts.CourierBold;
+        if (italic) return StandardFonts.CourierOblique;
+        return StandardFonts.Courier;
+      }
+      if (serif) {
+        if (bold && italic) return StandardFonts.TimesRomanBoldItalic;
+        if (bold) return StandardFonts.TimesRomanBold;
+        if (italic) return StandardFonts.TimesRomanItalic;
+        return StandardFonts.TimesRoman;
+      }
+      if (bold && italic) return StandardFonts.HelveticaBoldOblique;
+      if (bold) return StandardFonts.HelveticaBold;
+      if (italic) return StandardFonts.HelveticaOblique;
+      return StandardFonts.Helvetica;
+    }
+
+    async function buildFormattedPdf(runs) {
+      const { PDFDocument, rgb } = PDFLib;
+      const doc = await PDFDocument.create();
+      const fontCache = {};
+      const getFont = async (fam, bold, italic) => {
+        const key = `${fam}|${bold?1:0}|${italic?1:0}`;
+        if (!fontCache[key]) fontCache[key] = await doc.embedFont(pickStandardFont(fam, bold, italic));
+        return fontCache[key];
+      };
+
+      const marginX = 45, topY = 795, bottomY = 50, maxW = 595 - marginX * 2;
+      let page = doc.addPage([595, 842]);
+      let y = topY;
+      let x = marginX;
+      let lineHeight = 16;
+
+      const newLine = (extraGap = 0) => {
+        y -= (lineHeight + extraGap);
+        x = marginX;
+        lineHeight = 16;
+        if (y < bottomY) {
+          page = doc.addPage([595, 842]);
+          y = topY;
+        }
+      };
+
+      for (const r of runs) {
+        if (r.breakLine) {
+          newLine(r.gap || 0);
+          continue;
+        }
+        const size = Math.max(7, Math.min(36, r.size || 11));
+        lineHeight = Math.max(lineHeight, size * 1.38);
+        const font = await getFont(r.family, r.bold, r.italic);
+        const [cr, cg, cb] = r.color || [0.08, 0.1, 0.15];
+        const clean = sanitizePdfText(r.text);
+        if (!clean) continue;
+
+        const tokens = clean.split(/(\s+)/);
+        for (const tok of tokens) {
+          if (!tok) continue;
+          const w = font.widthOfTextAtSize(tok, size);
+          if (x > marginX && x + w > marginX + maxW) {
+            newLine(0);
+            if (/^\s+$/.test(tok)) continue;
+          }
+          if (x === marginX && /^\s+$/.test(tok)) continue;
+          page.drawText(tok, { x, y, size, font, color: rgb(cr, cg, cb) });
+          x += w;
         }
       }
-      return await d.save();
+      return await doc.save();
+    }
+
+    async function docxToRuns(file) {
+      const buf = await file.arrayBuffer();
+      const htmlRes = await mammoth.convertToHtml({ arrayBuffer: buf });
+      const container = document.createElement("div");
+      container.innerHTML = htmlRes.value || "";
+      const runs = [];
+      const headingSizes = { H1: 20, H2: 17, H3: 14.5, H4: 13, H5: 12, H6: 11 };
+
+      function walk(node, style) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          if (node.nodeValue && node.nodeValue.length) {
+            runs.push({ ...style, text: node.nodeValue });
+          }
+          return;
+        }
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        const tag = node.tagName.toUpperCase();
+        const next = { ...style };
+
+        if (tag === "B" || tag === "STRONG" || /^H[1-6]$/.test(tag)) next.bold = true;
+        if (tag === "I" || tag === "EM") next.italic = true;
+        if (headingSizes[tag]) next.size = headingSizes[tag];
+        if (tag === "CODE" || tag === "PRE") next.family = "Courier";
+
+        const st = node.getAttribute("style") || "";
+        const colM = st.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i);
+        const szM = st.match(/font-size\s*:\s*([\d.]+)(pt|px)?/i);
+        const famM = st.match(/font-family\s*:\s*([^;]+)/i);
+        if (colM) {
+          const parsed = parseCssColor(colM[1]);
+          if (parsed) next.color = parsed;
+        }
+        if (szM) {
+          const v = parseFloat(szM[1]);
+          next.size = szM[2] === "px" ? v * 0.75 : v;
+        }
+        if (famM) next.family = famM[1].replace(/['"]/g, "");
+
+        if (tag === "BR") {
+          runs.push({ breakLine: true, gap: 0 });
+          return;
+        }
+
+        const isBlock = /^(P|DIV|H[1-6]|LI|TR|BLOCKQUOTE|PRE)$/.test(tag);
+        if (isBlock && runs.length && !runs[runs.length - 1].breakLine) {
+          runs.push({ breakLine: true, gap: 0 });
+        }
+
+        const prefix = tag === "LI" ? "• " : "";
+        if (prefix) runs.push({ ...next, text: prefix });
+
+        for (const ch of node.childNodes) walk(ch, next);
+
+        if (isBlock) {
+          runs.push({ breakLine: true, gap: /^H[1-6]$/.test(tag) ? 4 : 2 });
+        }
+      }
+
+      walk(container, { size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] });
+      return runs;
+    }
+
+    function plainTextToRuns(txt) {
+      const runs = [];
+      const lines = (txt || "").split(/\r?\n/);
+      lines.forEach((ln, idx) => {
+        runs.push({ text: ln, size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] });
+        if (idx < lines.length - 1) runs.push({ breakLine: true, gap: 0 });
+      });
+      return runs;
     }
 
     async function imgToPdf(file) {
       const { PDFDocument } = PDFLib;
       const d = await PDFDocument.create(), b = new Uint8Array(await file.arrayBuffer());
       const img = file.name.toLowerCase().endsWith(".png") ? await d.embedPng(b) : await d.embedJpg(b);
-      const p = d.addPage([img.width,img.height]);
-      p.drawImage(img,{x:0,y:0,width:img.width,height:img.height});
+      const p = d.addPage([img.width, img.height]);
+      p.drawImage(img, { x: 0, y: 0, width: img.width, height: img.height });
       return await d.save();
     }
 
@@ -138,21 +275,40 @@
       $("ocrBtn").disabled = !/\.(png|jpg|jpeg|pdf)$/.test(n);
       if (n.endsWith(".pdf")) S.bytes = new Uint8Array(await file.arrayBuffer());
       else if (/\.(png|jpg|jpeg)$/.test(n)) S.bytes = await imgToPdf(file);
-      else S.bytes = await textToPdf(await extractDocText(file));
+      else if (n.endsWith(".docx") && window.mammoth) S.bytes = await buildFormattedPdf(await docxToRuns(file));
+      else {
+        const raw = (await file.text()).replace(/<[^>]+>/g, " ");
+        S.bytes = await buildFormattedPdf(plainTextToRuns(raw));
+      }
       $("openEditBtn").disabled=false; $("vEdit").disabled=false;
       $("status").textContent = "Ready to convert, OCR, or edit.";
       toast(`Loaded ${file.name}`);
     }
 
-    function openEd(left,top,init,ptX,ptY,ptW,ptH,fs) {
+    function detectStyleFromPdfFont(fontName, fontHeightPx) {
+      const fn = (fontName || "").toLowerCase();
+      const bold = fn.includes("bold") || fn.includes("black") || fn.includes("heavy") || fn.includes("semibold") || fn.includes("demi");
+      const italic = fn.includes("italic") || fn.includes("oblique") || fn.includes("slant");
+      const size = Math.max(7, Math.min(36, Math.round((fontHeightPx / 1.3) * 10) / 10));
+      return { bold, italic, size, family: fn };
+    }
+
+    function openEd(left, top, init, ptX, ptY, ptW, ptH, style) {
       document.querySelectorAll(".ed").forEach(e=>e.remove());
       const inp = document.createElement("input");
       inp.className="ed"; inp.value=init; inp.style.left=left+"px"; inp.style.top=top+"px";
+      inp.style.fontWeight = style.bold ? "700" : "400";
+      inp.style.fontStyle = style.italic ? "italic" : "normal";
+      inp.style.fontSize = Math.max(10, Math.round(style.size * 1.3)) + "px";
       const done = () => {
         const val=inp.value.trim(); inp.remove();
         if (!val || val===init) return;
         push();
-        S.edits.push({pg:S.pg,type:"rep",text:val,ptX,ptY,ptW:Math.max(ptW,val.length*fs*.55),ptH,fs});
+        S.edits.push({
+          pg:S.pg, type:"rep", text:val, ptX, ptY,
+          ptW:Math.max(ptW, val.length * style.size * 0.58), ptH,
+          fs:style.size, bold:style.bold, italic:style.italic, family:style.family
+        });
         render(); toast("Updated text");
       };
       inp.addEventListener("keydown",e=>{ if(e.key==="Enter")done(); if(e.key==="Escape")inp.remove(); });
@@ -174,7 +330,12 @@
         const r = vp.convertToViewportRectangle([e.ptX,e.ptY,e.ptX+e.ptW,e.ptY+e.ptH]);
         const x=Math.min(r[0],r[2]), y=Math.min(r[1],r[3]), w=Math.abs(r[2]-r[0]), h=Math.abs(r[3]-r[1]);
         if (e.type!=="add"){ ctx.fillStyle="#fff"; ctx.fillRect(x,y,w,h); }
-        if (e.type!=="er"){ ctx.fillStyle="#0f172a"; ctx.font=`${Math.max(10,Math.round(e.fs*1.3))}px Helvetica,sans-serif`; ctx.fillText(e.text,x+2,y+h-4); }
+        if (e.type!=="er"){
+          ctx.fillStyle="#0f172a";
+          const px = Math.max(10, Math.round((e.fs||11)*1.3));
+          ctx.font=`${e.italic?"italic ":""}${e.bold?"bold ":""}${px}px Helvetica,sans-serif`;
+          ctx.fillText(sanitizePdfText(e.text),x+2,y+h-4);
+        }
       }
       const tc = await page.getTextContent(), lay = $("layer");
       lay.style.width=vp.width+"px"; lay.style.height=vp.height+"px";
@@ -183,12 +344,13 @@
         if (!it.str.trim()) continue;
         const tx = pdfjsLib.Util.transform(vp.transform,it.transform), fh = Math.hypot(tx[2],tx[3])||12;
         const l=tx[4], t=tx[5]-fh, w=Math.max(18,it.width*vp.scale), h=fh*1.15;
+        const st = detectStyleFromPdfFont(it.fontName, fh);
         const d = document.createElement("div"); d.className="sp";
         d.style.cssText=`left:${l}px;top:${t}px;width:${w}px;height:${h}px`; d.title=it.str;
         d.addEventListener("click",ev=>{
           if (S.tool!=="edit") return; ev.stopPropagation();
           const a=vp.convertToPdfPoint(l,t+h), b=vp.convertToPdfPoint(l+w,t);
-          openEd(l,t,it.str,Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(16,Math.abs(b[0]-a[0])),Math.max(10,Math.abs(b[1]-a[1])),fh/1.3);
+          openEd(l,t,it.str,Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(16,Math.abs(b[0]-a[0])),Math.max(10,Math.abs(b[1]-a[1])),st);
         });
         lay.appendChild(d);
       }
@@ -234,7 +396,7 @@
       $("status").textContent="Running OCR...";
       const w=await Tesseract.createWorker("eng",1,{logger:m=>{if(m.status==="recognizing text")$("status").textContent=`OCR ${Math.round(m.progress*100)}%`;}});
       const {data}=await w.recognize(S.file); await w.terminate();
-      S.bytes=await textToPdf(data.text||""); S.pg=1;
+      S.bytes=await buildFormattedPdf(plainTextToRuns(data.text||"")); S.pg=1;
       $("status").textContent="OCR complete. Open Editor to edit."; toast("OCR done");
     });
     $("openEditBtn").addEventListener("click",()=>{show("e");render();});
@@ -248,11 +410,16 @@
     $("nextBtn").addEventListener("click",()=>{S.pg++;render();});
     $("undoBtn").addEventListener("click",()=>{const p=S.hist.pop();if(!p)return;S.edits=JSON.parse(p);$("undoBtn").disabled=!S.hist.length;render();});
     $("saveBtn").addEventListener("click",async()=>{
-      const {PDFDocument,StandardFonts,rgb}=PDFLib, d=await PDFDocument.load(S.bytes.slice()), f=await d.embedFont(StandardFonts.Helvetica), pgs=d.getPages();
+      const {PDFDocument,rgb}=PDFLib, d=await PDFDocument.load(S.bytes.slice()), pgs=d.getPages();
+      const cache={};
+      const getF=async(fam,b,i)=>{const k=`${fam}|${b?1:0}|${i?1:0}`;if(!cache[k])cache[k]=await d.embedFont(pickStandardFont(fam,b,i));return cache[k];};
       for(const e of S.edits){
         const p=pgs[e.pg-1]; if(!p)continue;
         if(e.type!=="add")p.drawRectangle({x:e.ptX,y:e.ptY,width:e.ptW,height:e.ptH,color:rgb(1,1,1)});
-        if(e.type!=="er")p.drawText(e.text,{x:e.ptX,y:e.ptY+2,size:e.fs||11,font:f,color:rgb(.06,.09,.16)});
+        if(e.type!=="er"){
+          const f=await getF(e.family,e.bold,e.italic);
+          p.drawText(sanitizePdfText(e.text),{x:e.ptX,y:e.ptY+2,size:e.fs||11,font:f,color:rgb(.06,.09,.16)});
+        }
       }
       dl(await d.save(),(S.file?.name||"doc").replace(/\.[^.]+$/,"")+"-edited.pdf");
       toast("Downloaded edited PDF");
