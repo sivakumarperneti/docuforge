@@ -10,7 +10,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
   <style>
-    :root { --bg:#0b1020; --card:#141c30; --bdr:rgba(255,255,255,.14); --tx:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; }
+    :root { --bg:#0b1020; --card:#141c30; --bdr:rgba(255,255,255,.14); --tx:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; --red:#ef4444; }
     body.light { --bg:#f1f5f9; --card:#ffffff; --bdr:rgba(15,23,42,.14); --tx:#0f172a; --mut:#475569; --acc:#0284c7; }
     *{box-sizing:border-box;margin:0;padding:0}
     body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--tx);min-height:100vh}
@@ -18,6 +18,8 @@
     .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
     button{border:1px solid var(--bdr);background:var(--card);color:var(--tx);padding:7px 13px;border-radius:999px;cursor:pointer;font-size:.86rem}
     button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+    button.del{border-color:rgba(239,68,68,.5);color:#fca5a5}
+    button.del:hover:not(:disabled){background:var(--red);color:#fff;border-color:var(--red)}
     button:disabled{opacity:.4;cursor:not-allowed}
     main{max-width:1100px;margin:24px auto;padding:0 16px}
     .view{display:none}.view.on{display:block}
@@ -27,11 +29,12 @@
     .stage{position:relative;display:inline-block;margin-top:14px;background:#fff;border-radius:8px;overflow:hidden}
     #layer{position:absolute;inset:0}
     #layer.erase{cursor:crosshair}
-    #box{position:absolute;border:2px dashed #ef4444;background:rgba(239,68,68,.15);display:none;pointer-events:none;z-index:20}
+    #box{position:absolute;border:2px dashed var(--red);background:rgba(239,68,68,.15);display:none;pointer-events:none;z-index:20}
     .sp{position:absolute;cursor:pointer;border:1px dashed transparent}
     .sp:hover{border-color:var(--acc);background:rgba(56,189,248,.12)}
+    .sp.sel{border:2px solid var(--red);background:rgba(239,68,68,.16)}
     .ed{position:absolute;z-index:30;padding:2px 6px;border:2px solid var(--acc);border-radius:5px;background:#fff;color:#0f172a;min-width:120px}
-    #toast{position:fixed;bottom:16px;right:16px;background:var(--card);border:1px solid var(--acc);padding:9px 14px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none}
+    #toast{position:fixed;bottom:16px;right:16px;background:var(--card);border:1px solid var(--acc);padding:9px 14px;border-radius:10px;opacity:0;transition:.2s;pointer-events:none;z-index:50}
     #toast.on{opacity:1}
   </style>
 </head>
@@ -65,9 +68,11 @@
     <section id="editView" class="view">
       <div class="card">
         <div class="row">
+          <button id="tSel">Select & Delete</button>
           <button id="tEdit" class="on">Edit Text</button>
           <button id="tErase">Drag Erase</button>
           <button id="tAdd">Add Text</button>
+          <button id="delSelBtn" class="del" disabled>Delete Selected</button>
           <button id="undoBtn" disabled>Undo</button>
           <button id="saveBtn" class="on" disabled>Download PDF</button>
           <span style="margin-left:auto" class="row">
@@ -86,13 +91,19 @@
   <div id="toast"></div>
   <script>
     pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-    const S = { file:null, bytes:null, pg:1, total:1, vp:null, tool:"edit", edits:[], hist:[], drag:null };
+    const S = { file:null, bytes:null, pg:1, total:1, vp:null, tool:"edit", edits:[], hist:[], drag:null, selected:null };
     const $ = id => document.getElementById(id);
     const toast = m => { const t=$("toast"); t.textContent=m; t.classList.add("on"); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove("on"),2200); };
     const push = () => { S.hist.push(JSON.stringify(S.edits)); $("undoBtn").disabled=false; $("saveBtn").disabled=false; };
     const dl = (b,name,type="application/pdf") => { const u=URL.createObjectURL(new Blob([b],{type})); const a=document.createElement("a"); a.href=u; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(u),1000); };
     const show = v => { $("convView").classList.toggle("on",v==="c"); $("editView").classList.toggle("on",v==="e"); $("vConv").classList.toggle("on",v==="c"); $("vEdit").classList.toggle("on",v==="e"); };
-    const setTool = t => { S.tool=t; ["tEdit","tErase","tAdd"].forEach(id=>$(id).classList.remove("on")); $({edit:"tEdit",erase:"tErase",add:"tAdd"}[t]).classList.add("on"); $("layer").classList.toggle("erase",t==="erase"); };
+    const setTool = t => {
+      S.tool=t; S.selected=null; $("delSelBtn").disabled=true;
+      ["tSel","tEdit","tErase","tAdd"].forEach(id=>$(id).classList.remove("on"));
+      $({select:"tSel",edit:"tEdit",erase:"tErase",add:"tAdd"}[t]).classList.add("on");
+      $("layer").classList.toggle("erase",t==="erase");
+      render();
+    };
 
     const sanitizePdfText = s => (s || "").replace(/[^\x20-\x7E]/g, " ");
 
@@ -149,15 +160,11 @@
           const lineTwips = spEl?.getAttribute("w:line") ? parseFloat(spEl.getAttribute("w:line")) : null;
           const lineRule = spEl?.getAttribute("w:lineRule") || "auto";
           let lineHeightPt = null;
-          if (lineTwips) {
-            lineHeightPt = lineRule === "exact" || lineRule === "atLeast" ? lineTwips / 20 : null;
-          }
+          if (lineTwips && (lineRule === "exact" || lineRule === "atLeast")) lineHeightPt = lineTwips / 20;
           const numPr = p.getElementsByTagNameNS("*", "numPr")[0];
           const ilvl = numPr?.getElementsByTagNameNS("*", "ilvl")[0]?.getAttribute("w:val");
           const isNum = !!numPr;
-          if (text.length || beforePt || afterPt) {
-            list.push({ text, beforePt, afterPt, lineHeightPt, isNum, ilvl: ilvl ? +ilvl : 0 });
-          }
+          if (text.length || beforePt || afterPt) list.push({ text, beforePt, afterPt, lineHeightPt, isNum, ilvl: ilvl ? +ilvl : 0 });
         }
       } catch (_) {}
       return list;
@@ -172,99 +179,60 @@
         if (!fontCache[key]) fontCache[key] = await doc.embedFont(pickStandardFont(fam, bold, italic));
         return fontCache[key];
       };
-
       const pageW = 595, pageH = 842, marginX = 45, topY = 795, bottomY = 50;
-      let page = doc.addPage([pageW, pageH]);
-      let y = topY;
-
-      const ensureSpace = (needed) => {
-        if (y - needed < bottomY) {
-          page = doc.addPage([pageW, pageH]);
-          y = topY;
-        }
-      };
+      let page = doc.addPage([pageW, pageH]), y = topY;
+      const ensureSpace = needed => { if (y - needed < bottomY) { page = doc.addPage([pageW, pageH]); y = topY; } };
 
       for (const blk of blocks) {
-        const beforePt = Math.max(0, blk.beforePt ?? 0);
-        const afterPt = Math.max(0, blk.afterPt ?? 6);
-        y -= beforePt;
+        y -= Math.max(0, blk.beforePt ?? 0);
         ensureSpace(20);
-
         const baseSize = Math.max(7, Math.min(36, blk.size || 11));
         const indentX = marginX + (blk.indentPt || 0);
         const maxW = pageW - marginX - indentX;
-
-        // Build wrapped lines of styled runs
         const lines = [[]];
-        let curLineWidth = 0;
+        let curW = 0;
 
-        const pushToLines = (txt, runStyle, forceNewLine = false) => {
-          const fSize = Math.max(7, Math.min(36, runStyle.size || baseSize));
-          const font = runStyle._font;
-          if (forceNewLine) {
-            lines.push([]);
-            curLineWidth = 0;
-            return;
-          }
+        const pushTok = (txt, st, forceNL = false) => {
+          if (forceNL) { lines.push([]); curW = 0; return; }
           const clean = sanitizePdfText(txt);
           if (!clean) return;
-          const parts = clean.split(/(\s+)/);
-          for (const part of parts) {
+          for (const part of clean.split(/(\s+)/)) {
             if (!part) continue;
-            const w = font.widthOfTextAtSize(part, fSize);
-            if (curLineWidth > 0 && curLineWidth + w > maxW) {
-              lines.push([]);
-              curLineWidth = 0;
-              if (/^\s+$/.test(part)) continue;
-            }
-            if (curLineWidth === 0 && /^\s+$/.test(part)) continue;
-            lines[lines.length - 1].push({ text: part, w, size: fSize, font, color: runStyle.color });
-            curLineWidth += w;
+            const w = st._font.widthOfTextAtSize(part, st.size);
+            if (curW > 0 && curW + w > maxW) { lines.push([]); curW = 0; if (/^\s+$/.test(part)) continue; }
+            if (curW === 0 && /^\s+$/.test(part)) continue;
+            lines[lines.length - 1].push({ text: part, w, size: st.size, font: st._font, color: st.color });
+            curW += w;
           }
         };
 
         for (const r of blk.runs) {
-          if (r.breakLine) {
-            pushToLines("", r, true);
-            continue;
-          }
+          if (r.breakLine) { pushTok("", r, true); continue; }
           const fSize = Math.max(7, Math.min(36, r.size || baseSize));
           const font = await getFont(r.family || blk.family, r.bold ?? blk.bold, r.italic ?? blk.italic);
-          pushToLines(r.text, { ...r, size: fSize, _font: font, color: r.color || blk.color || [0.08, 0.1, 0.15] }, false);
+          pushTok(r.text, { ...r, size: fSize, _font: font, color: r.color || blk.color || [0.08, 0.1, 0.15] }, false);
         }
 
         for (let idx = 0; idx < lines.length; idx++) {
           const line = lines[idx];
-          const maxRunSize = line.length ? Math.max(...line.map(item => item.size)) : baseSize;
+          const maxRunSize = line.length ? Math.max(...line.map(i => i.size)) : baseSize;
           const stepY = blk.lineHeightPt || Math.max(maxRunSize * 1.32, maxRunSize + 4);
           ensureSpace(stepY);
-
           let drawX = indentX;
           if (idx === 0 && blk.bullet) {
             const bFont = await getFont(blk.family, false, false);
-            const bSize = baseSize;
             const bText = blk.bullet + " ";
-            const bWidth = bFont.widthOfTextAtSize(bText, bSize);
-            page.drawText(bText, {
-              x: Math.max(marginX, indentX - bWidth),
-              y,
-              size: bSize,
-              font: bFont,
-              color: rgb(...(blk.color || [0.08, 0.1, 0.15]))
-            });
+            const bWidth = bFont.widthOfTextAtSize(bText, baseSize);
+            page.drawText(bText, { x: Math.max(marginX, indentX - bWidth), y, size: baseSize, font: bFont, color: rgb(...(blk.color || [0.08, 0.1, 0.15])) });
           }
-
           for (const item of line) {
-            const [cr, cg, cb] = item.color;
-            page.drawText(item.text, { x: drawX, y, size: item.size, font: item.font, color: rgb(cr, cg, cb) });
+            page.drawText(item.text, { x: drawX, y, size: item.size, font: item.font, color: rgb(...item.color) });
             drawX += item.w;
           }
           y -= stepY;
         }
-
-        y -= afterPt;
+        y -= Math.max(0, blk.afterPt ?? 6);
       }
-
       return await doc.save();
     }
 
@@ -274,27 +242,19 @@
       const htmlRes = await mammoth.convertToHtml({ arrayBuffer: buf });
       const container = document.createElement("div");
       container.innerHTML = htmlRes.value || "";
-
       const blocks = [];
       let pIndex = 0;
       const headingSizes = { H1: 20, H2: 17, H3: 14.5, H4: 13, H5: 12, H6: 11 };
 
       function collectRuns(node, style, outRuns) {
-        if (node.nodeType === Node.TEXT_NODE) {
-          if (node.nodeValue) outRuns.push({ ...style, text: node.nodeValue });
-          return;
-        }
+        if (node.nodeType === Node.TEXT_NODE) { if (node.nodeValue) outRuns.push({ ...style, text: node.nodeValue }); return; }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const tag = node.tagName.toUpperCase();
-        if (tag === "BR") {
-          outRuns.push({ breakLine: true });
-          return;
-        }
+        if (tag === "BR") { outRuns.push({ breakLine: true }); return; }
         const next = { ...style };
         if (tag === "B" || tag === "STRONG") next.bold = true;
         if (tag === "I" || tag === "EM") next.italic = true;
         if (tag === "CODE" || tag === "PRE") next.family = "Courier";
-
         const st = node.getAttribute("style") || "";
         const colM = st.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i);
         const szM = st.match(/font-size\s*:\s*([\d.]+)(pt|px)?/i);
@@ -302,75 +262,45 @@
         if (colM) { const c = parseCssColor(colM[1]); if (c) next.color = c; }
         if (szM) { const v = parseFloat(szM[1]); next.size = szM[2] === "px" ? v * 0.75 : v; }
         if (famM) next.family = famM[1].replace(/['"]/g, "");
-
         for (const ch of node.childNodes) collectRuns(ch, next, outRuns);
       }
 
       function walkBlocks(node, listCtx) {
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const tag = node.tagName.toUpperCase();
-
         if (tag === "UL" || tag === "OL") {
-          const nextCtx = {
-            type: tag === "OL" ? "ol" : "ul",
-            depth: (listCtx?.depth || 0) + 1,
-            index: 0
-          };
+          const nextCtx = { type: tag === "OL" ? "ol" : "ul", depth: (listCtx?.depth || 0) + 1, index: 0 };
           for (const ch of node.childNodes) walkBlocks(ch, nextCtx);
           return;
         }
-
         if (/^(P|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(tag)) {
-          const hasNestedBlock = [...node.children].some(c => /^(P|UL|OL|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(c.tagName.toUpperCase()));
-          if (tag === "DIV" && hasNestedBlock) {
-            for (const ch of node.childNodes) walkBlocks(ch, listCtx);
-            return;
-          }
-
+          const hasNested = [...node.children].some(c => /^(P|UL|OL|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(c.tagName.toUpperCase()));
+          if (tag === "DIV" && hasNested) { for (const ch of node.childNodes) walkBlocks(ch, listCtx); return; }
           const spMeta = xmlSpacings[pIndex++] || {};
           const baseSize = headingSizes[tag] || 11;
           const isBold = /^H[1-6]$/.test(tag);
           const runs = [];
           collectRuns(node, { size: baseSize, bold: isBold, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] }, runs);
-
-          let bullet = null;
-          let indentPt = 0;
+          let bullet = null, indentPt = 0;
           if (tag === "LI" && listCtx) {
-            listCtx.index += 1;
-            const depth = listCtx.depth;
-            indentPt = depth * 18;
-            if (listCtx.type === "ol") {
-              bullet = `${listCtx.index}.`;
-            } else {
-              bullet = depth === 1 ? "•" : depth === 2 ? "◦" : "▪";
-            }
+            listCtx.index += 1; indentPt = listCtx.depth * 18;
+            bullet = listCtx.type === "ol" ? `${listCtx.index}.` : (listCtx.depth === 1 ? "•" : listCtx.depth === 2 ? "◦" : "▪");
           } else if (spMeta.isNum) {
             indentPt = (spMeta.ilvl + 1) * 18;
             bullet = spMeta.ilvl === 0 ? "•" : "◦";
           }
-
-          const hasContent = runs.some(r => r.breakLine || (r.text && r.text.trim().length > 0));
-          if (hasContent) {
+          if (runs.some(r => r.breakLine || (r.text && r.text.trim().length > 0))) {
             blocks.push({
-              runs,
-              size: baseSize,
-              bold: isBold,
-              italic: false,
-              family: "Helvetica",
-              color: [0.08, 0.1, 0.15],
+              runs, size: baseSize, bold: isBold, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15],
               beforePt: spMeta.beforePt ?? (/^H[1-6]$/.test(tag) ? 8 : 0),
               afterPt: spMeta.afterPt ?? (/^H[1-6]$/.test(tag) ? 6 : 6),
-              lineHeightPt: spMeta.lineHeightPt || null,
-              bullet,
-              indentPt
+              lineHeightPt: spMeta.lineHeightPt || null, bullet, indentPt
             });
           }
           return;
         }
-
         for (const ch of node.childNodes) walkBlocks(ch, listCtx);
       }
-
       for (const ch of container.childNodes) walkBlocks(ch, null);
       return blocks;
     }
@@ -394,7 +324,8 @@
 
     async function loadFile(file) {
       if (!file) return;
-      S.file=file; S.pg=1; S.edits=[]; S.hist=[]; $("undoBtn").disabled=true; $("saveBtn").disabled=true;
+      S.file=file; S.pg=1; S.edits=[]; S.hist=[]; S.selected=null;
+      $("undoBtn").disabled=true; $("saveBtn").disabled=true; $("delSelBtn").disabled=true;
       $("fname").textContent = `${file.name} (${Math.round(file.size/1024)} KB)`;
       const n = file.name.toLowerCase();
       $("toPdfBtn").disabled=false; $("toTxtBtn").disabled=false;
@@ -402,10 +333,7 @@
       if (n.endsWith(".pdf")) S.bytes = new Uint8Array(await file.arrayBuffer());
       else if (/\.(png|jpg|jpeg)$/.test(n)) S.bytes = await imgToPdf(file);
       else if (n.endsWith(".docx") && window.mammoth) S.bytes = await buildFormattedPdf(await docxToBlocks(file));
-      else {
-        const raw = (await file.text()).replace(/<[^>]+>/g, " ");
-        S.bytes = await buildFormattedPdf(plainTextToBlocks(raw));
-      }
+      else S.bytes = await buildFormattedPdf(plainTextToBlocks((await file.text()).replace(/<[^>]+>/g, " ")));
       $("openEditBtn").disabled=false; $("vEdit").disabled=false;
       $("status").textContent = "Ready to convert, OCR, or edit.";
       toast(`Loaded ${file.name}`);
@@ -442,6 +370,24 @@
       $("layer").appendChild(inp); inp.focus(); inp.select();
     }
 
+    function selectBox(ptX, ptY, ptW, ptH, label) {
+      S.selected = { pg:S.pg, ptX, ptY, ptW, ptH, label };
+      $("delSelBtn").disabled = false;
+      render();
+      toast(label ? `Selected: ${label}` : "Selected area — click Delete Selected or press Del");
+    }
+
+    function deleteSelected() {
+      if (!S.selected) return;
+      const { pg, ptX, ptY, ptW, ptH } = S.selected;
+      push();
+      S.edits.push({ pg, type:"er", ptX, ptY, ptW, ptH });
+      S.selected = null;
+      $("delSelBtn").disabled = true;
+      render();
+      toast("Removed selected content");
+    }
+
     async function render() {
       if (!S.bytes) return;
       const pdf = await pdfjsLib.getDocument({data:S.bytes.slice()}).promise;
@@ -452,7 +398,9 @@
       const cvs = $("cvs"); cvs.width=vp.width; cvs.height=vp.height;
       const ctx = cvs.getContext("2d");
       await page.render({canvasContext:ctx,viewport:vp}).promise;
-      for (const e of S.edits.filter(x=>x.pg===S.pg)) {
+
+      const pageEdits = S.edits.filter(x=>x.pg===S.pg);
+      for (const e of pageEdits) {
         const r = vp.convertToViewportRectangle([e.ptX,e.ptY,e.ptX+e.ptW,e.ptY+e.ptH]);
         const x=Math.min(r[0],r[2]), y=Math.min(r[1],r[3]), w=Math.abs(r[2]-r[0]), h=Math.abs(r[3]-r[1]);
         if (e.type!=="add"){ ctx.fillStyle="#fff"; ctx.fillRect(x,y,w,h); }
@@ -463,29 +411,46 @@
           ctx.fillText(sanitizePdfText(e.text),x+2,y+h-4);
         }
       }
+
       const tc = await page.getTextContent(), lay = $("layer");
       lay.style.width=vp.width+"px"; lay.style.height=vp.height+"px";
-      lay.querySelectorAll(".sp,.ed").forEach(n=>n.remove());
+      lay.querySelectorAll(".sp,.ed,.sel-box").forEach(n=>n.remove());
+
       for (const it of tc.items) {
         if (!it.str.trim()) continue;
         const tx = pdfjsLib.Util.transform(vp.transform,it.transform), fh = Math.hypot(tx[2],tx[3])||12;
         const l=tx[4], t=tx[5]-fh, w=Math.max(18,it.width*vp.scale), h=fh*1.15;
+        const a=vp.convertToPdfPoint(l,t+h), b=vp.convertToPdfPoint(l+w,t);
+        const ptX=Math.min(a[0],b[0]), ptY=Math.min(a[1],b[1]), ptW=Math.max(16,Math.abs(b[0]-a[0])), ptH=Math.max(10,Math.abs(b[1]-a[1]));
+
+        // Skip hitbox if already erased so blank areas don't trigger accidental actions
+        const isErased = pageEdits.some(e => e.type==="er" &&
+          Math.abs(e.ptX - ptX) < 4 && Math.abs(e.ptY - ptY) < 4 && Math.abs(e.ptW - ptW) < 8);
+        if (isErased) continue;
+
         const st = detectStyleFromPdfFont(it.fontName, fh);
         const d = document.createElement("div"); d.className="sp";
         d.style.cssText=`left:${l}px;top:${t}px;width:${w}px;height:${h}px`; d.title=it.str;
         d.addEventListener("click",ev=>{
-          if (S.tool!=="edit") return; ev.stopPropagation();
-          const a=vp.convertToPdfPoint(l,t+h), b=vp.convertToPdfPoint(l+w,t);
-          openEd(l,t,it.str,Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(16,Math.abs(b[0]-a[0])),Math.max(10,Math.abs(b[1]-a[1])),st);
+          ev.stopPropagation();
+          if (S.tool==="select") selectBox(ptX, ptY, ptW, ptH, it.str.slice(0,30));
+          else if (S.tool==="edit") openEd(l,t,it.str,ptX,ptY,ptW,ptH,st);
         });
         lay.appendChild(d);
+      }
+
+      if (S.selected && S.selected.pg===S.pg) {
+        const r = vp.convertToViewportRectangle([S.selected.ptX,S.selected.ptY,S.selected.ptX+S.selected.ptW,S.selected.ptY+S.selected.ptH]);
+        const sb = document.createElement("div"); sb.className="sel-box";
+        sb.style.cssText=`position:absolute;left:${Math.min(r[0],r[2])}px;top:${Math.min(r[1],r[3])}px;width:${Math.abs(r[2]-r[0])}px;height:${Math.abs(r[3]-r[1])}px;border:2px solid var(--red);background:rgba(239,68,68,.16);pointer-events:none;z-index:22`;
+        lay.appendChild(sb);
       }
     }
 
     $("layer").addEventListener("mousedown",e=>{
-      if (S.tool!=="erase"||e.button!==0) return;
+      if (!["erase","select"].includes(S.tool)||e.button!==0) return;
       const r=$("layer").getBoundingClientRect(), sx=e.clientX-r.left, sy=e.clientY-r.top;
-      S.drag={sx,sy,x:sx,y:sy,w:0,h:0};
+      S.drag={sx,sy,x:sx,y:sy,w:0,h:0,mode:S.tool};
       const b=$("box"); b.style.cssText=`left:${sx}px;top:${sy}px;width:0;height:0;display:block`;
     });
     window.addEventListener("mousemove",e=>{
@@ -497,11 +462,16 @@
     });
     window.addEventListener("mouseup",()=>{
       if (!S.drag) return;
-      const {x,y,w,h}=S.drag; S.drag=null; $("box").style.display="none";
+      const {x,y,w,h,mode}=S.drag; S.drag=null; $("box").style.display="none";
       if (!S.vp||w<4||h<4) return;
       const a=S.vp.convertToPdfPoint(x,y+h), b=S.vp.convertToPdfPoint(x+w,y);
-      push(); S.edits.push({pg:S.pg,type:"er",ptX:Math.min(a[0],b[0]),ptY:Math.min(a[1],b[1]),ptW:Math.abs(b[0]-a[0]),ptH:Math.abs(b[1]-a[1])});
-      render(); toast("Erased area");
+      const ptX=Math.min(a[0],b[0]), ptY=Math.min(a[1],b[1]), ptW=Math.abs(b[0]-a[0]), ptH=Math.abs(b[1]-a[1]);
+      if (mode==="select") {
+        selectBox(ptX, ptY, ptW, ptH, "Custom selection");
+      } else {
+        push(); S.edits.push({pg:S.pg,type:"er",ptX,ptY,ptW,ptH});
+        render(); toast("Erased area");
+      }
     });
     $("layer").addEventListener("click",e=>{
       if (S.tool!=="add"||!S.vp||e.target!==$("layer")) return;
@@ -509,6 +479,12 @@
       if (!txt) return;
       push(); S.edits.push({pg:S.pg,type:"add",text:txt,ptX:pt[0],ptY:pt[1],ptW:txt.length*6,ptH:14,fs:12});
       render(); toast("Added text");
+    });
+
+    window.addEventListener("keydown",e=>{
+      if ((e.key==="Delete"||e.key==="Backspace") && S.selected && !document.activeElement.matches("input,textarea")) {
+        e.preventDefault(); deleteSelected();
+      }
     });
 
     $("fileIn").addEventListener("change",e=>loadFile(e.target.files[0]));
@@ -529,12 +505,14 @@
     $("vConv").addEventListener("click",()=>show("c"));
     $("vEdit").addEventListener("click",()=>{show("e");render();});
     $("themeBtn").addEventListener("click",()=>document.body.classList.toggle("light"));
+    $("tSel").addEventListener("click",()=>setTool("select"));
     $("tEdit").addEventListener("click",()=>setTool("edit"));
     $("tErase").addEventListener("click",()=>setTool("erase"));
     $("tAdd").addEventListener("click",()=>setTool("add"));
+    $("delSelBtn").addEventListener("click",deleteSelected);
     $("prevBtn").addEventListener("click",()=>{S.pg--;render();});
     $("nextBtn").addEventListener("click",()=>{S.pg++;render();});
-    $("undoBtn").addEventListener("click",()=>{const p=S.hist.pop();if(!p)return;S.edits=JSON.parse(p);$("undoBtn").disabled=!S.hist.length;render();});
+    $("undoBtn").addEventListener("click",()=>{const p=S.hist.pop();if(!p)return;S.edits=JSON.parse(p);S.selected=null;$("delSelBtn").disabled=true;$("undoBtn").disabled=!S.hist.length;render();});
     $("saveBtn").addEventListener("click",async()=>{
       const {PDFDocument,rgb}=PDFLib, d=await PDFDocument.load(S.bytes.slice()), pgs=d.getPages();
       const cache={};
