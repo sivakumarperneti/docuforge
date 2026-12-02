@@ -7,6 +7,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
   <style>
     :root { --bg:#0b1020; --card:#141c30; --bdr:rgba(255,255,255,.14); --tx:#f1f5f9; --mut:#94a3b8; --acc:#38bdf8; }
@@ -111,7 +112,7 @@
     function pickStandardFont(familyHint, bold, italic) {
       const { StandardFonts } = PDFLib;
       const fam = (familyHint || "").toLowerCase();
-      const serif = fam.includes("times") || fam.includes("georgia") || fam.includes("serif") && !fam.includes("sans");
+      const serif = fam.includes("times") || fam.includes("georgia") || (fam.includes("serif") && !fam.includes("sans"));
       const mono = fam.includes("courier") || fam.includes("mono") || fam.includes("consolas");
       if (mono) {
         if (bold && italic) return StandardFonts.CourierBoldOblique;
@@ -131,7 +132,38 @@
       return StandardFonts.Helvetica;
     }
 
-    async function buildFormattedPdf(runs) {
+    async function extractDocxParagraphSpacing(buf) {
+      const list = [];
+      if (!window.JSZip) return list;
+      try {
+        const zip = await JSZip.loadAsync(buf);
+        const xmlStr = await zip.file("word/document.xml")?.async("string");
+        if (!xmlStr) return list;
+        const xmlDoc = new DOMParser().parseFromString(xmlStr, "application/xml");
+        const pNodes = [...xmlDoc.getElementsByTagNameNS("*", "p")];
+        for (const p of pNodes) {
+          const text = [...p.getElementsByTagNameNS("*", "t")].map(t => t.textContent || "").join("").trim();
+          const spEl = p.getElementsByTagNameNS("*", "spacing")[0];
+          const beforePt = spEl?.getAttribute("w:before") ? parseFloat(spEl.getAttribute("w:before")) / 20 : 0;
+          const afterPt = spEl?.getAttribute("w:after") ? parseFloat(spEl.getAttribute("w:after")) / 20 : 6;
+          const lineTwips = spEl?.getAttribute("w:line") ? parseFloat(spEl.getAttribute("w:line")) : null;
+          const lineRule = spEl?.getAttribute("w:lineRule") || "auto";
+          let lineHeightPt = null;
+          if (lineTwips) {
+            lineHeightPt = lineRule === "exact" || lineRule === "atLeast" ? lineTwips / 20 : null;
+          }
+          const numPr = p.getElementsByTagNameNS("*", "numPr")[0];
+          const ilvl = numPr?.getElementsByTagNameNS("*", "ilvl")[0]?.getAttribute("w:val");
+          const isNum = !!numPr;
+          if (text.length || beforePt || afterPt) {
+            list.push({ text, beforePt, afterPt, lineHeightPt, isNum, ilvl: ilvl ? +ilvl : 0 });
+          }
+        }
+      } catch (_) {}
+      return list;
+    }
+
+    async function buildFormattedPdf(blocks) {
       const { PDFDocument, rgb } = PDFLib;
       const doc = await PDFDocument.create();
       const fontCache = {};
@@ -141,120 +173,214 @@
         return fontCache[key];
       };
 
-      const marginX = 45, topY = 795, bottomY = 50, maxW = 595 - marginX * 2;
-      let page = doc.addPage([595, 842]);
+      const pageW = 595, pageH = 842, marginX = 45, topY = 795, bottomY = 50;
+      let page = doc.addPage([pageW, pageH]);
       let y = topY;
-      let x = marginX;
-      let lineHeight = 16;
 
-      const newLine = (extraGap = 0) => {
-        y -= (lineHeight + extraGap);
-        x = marginX;
-        lineHeight = 16;
-        if (y < bottomY) {
-          page = doc.addPage([595, 842]);
+      const ensureSpace = (needed) => {
+        if (y - needed < bottomY) {
+          page = doc.addPage([pageW, pageH]);
           y = topY;
         }
       };
 
-      for (const r of runs) {
-        if (r.breakLine) {
-          newLine(r.gap || 0);
-          continue;
-        }
-        const size = Math.max(7, Math.min(36, r.size || 11));
-        lineHeight = Math.max(lineHeight, size * 1.38);
-        const font = await getFont(r.family, r.bold, r.italic);
-        const [cr, cg, cb] = r.color || [0.08, 0.1, 0.15];
-        const clean = sanitizePdfText(r.text);
-        if (!clean) continue;
+      for (const blk of blocks) {
+        const beforePt = Math.max(0, blk.beforePt ?? 0);
+        const afterPt = Math.max(0, blk.afterPt ?? 6);
+        y -= beforePt;
+        ensureSpace(20);
 
-        const tokens = clean.split(/(\s+)/);
-        for (const tok of tokens) {
-          if (!tok) continue;
-          const w = font.widthOfTextAtSize(tok, size);
-          if (x > marginX && x + w > marginX + maxW) {
-            newLine(0);
-            if (/^\s+$/.test(tok)) continue;
+        const baseSize = Math.max(7, Math.min(36, blk.size || 11));
+        const indentX = marginX + (blk.indentPt || 0);
+        const maxW = pageW - marginX - indentX;
+
+        // Build wrapped lines of styled runs
+        const lines = [[]];
+        let curLineWidth = 0;
+
+        const pushToLines = (txt, runStyle, forceNewLine = false) => {
+          const fSize = Math.max(7, Math.min(36, runStyle.size || baseSize));
+          const font = runStyle._font;
+          if (forceNewLine) {
+            lines.push([]);
+            curLineWidth = 0;
+            return;
           }
-          if (x === marginX && /^\s+$/.test(tok)) continue;
-          page.drawText(tok, { x, y, size, font, color: rgb(cr, cg, cb) });
-          x += w;
+          const clean = sanitizePdfText(txt);
+          if (!clean) return;
+          const parts = clean.split(/(\s+)/);
+          for (const part of parts) {
+            if (!part) continue;
+            const w = font.widthOfTextAtSize(part, fSize);
+            if (curLineWidth > 0 && curLineWidth + w > maxW) {
+              lines.push([]);
+              curLineWidth = 0;
+              if (/^\s+$/.test(part)) continue;
+            }
+            if (curLineWidth === 0 && /^\s+$/.test(part)) continue;
+            lines[lines.length - 1].push({ text: part, w, size: fSize, font, color: runStyle.color });
+            curLineWidth += w;
+          }
+        };
+
+        for (const r of blk.runs) {
+          if (r.breakLine) {
+            pushToLines("", r, true);
+            continue;
+          }
+          const fSize = Math.max(7, Math.min(36, r.size || baseSize));
+          const font = await getFont(r.family || blk.family, r.bold ?? blk.bold, r.italic ?? blk.italic);
+          pushToLines(r.text, { ...r, size: fSize, _font: font, color: r.color || blk.color || [0.08, 0.1, 0.15] }, false);
         }
+
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx];
+          const maxRunSize = line.length ? Math.max(...line.map(item => item.size)) : baseSize;
+          const stepY = blk.lineHeightPt || Math.max(maxRunSize * 1.32, maxRunSize + 4);
+          ensureSpace(stepY);
+
+          let drawX = indentX;
+          if (idx === 0 && blk.bullet) {
+            const bFont = await getFont(blk.family, false, false);
+            const bSize = baseSize;
+            const bText = blk.bullet + " ";
+            const bWidth = bFont.widthOfTextAtSize(bText, bSize);
+            page.drawText(bText, {
+              x: Math.max(marginX, indentX - bWidth),
+              y,
+              size: bSize,
+              font: bFont,
+              color: rgb(...(blk.color || [0.08, 0.1, 0.15]))
+            });
+          }
+
+          for (const item of line) {
+            const [cr, cg, cb] = item.color;
+            page.drawText(item.text, { x: drawX, y, size: item.size, font: item.font, color: rgb(cr, cg, cb) });
+            drawX += item.w;
+          }
+          y -= stepY;
+        }
+
+        y -= afterPt;
       }
+
       return await doc.save();
     }
 
-    async function docxToRuns(file) {
+    async function docxToBlocks(file) {
       const buf = await file.arrayBuffer();
+      const xmlSpacings = await extractDocxParagraphSpacing(buf);
       const htmlRes = await mammoth.convertToHtml({ arrayBuffer: buf });
       const container = document.createElement("div");
       container.innerHTML = htmlRes.value || "";
-      const runs = [];
+
+      const blocks = [];
+      let pIndex = 0;
       const headingSizes = { H1: 20, H2: 17, H3: 14.5, H4: 13, H5: 12, H6: 11 };
 
-      function walk(node, style) {
+      function collectRuns(node, style, outRuns) {
         if (node.nodeType === Node.TEXT_NODE) {
-          if (node.nodeValue && node.nodeValue.length) {
-            runs.push({ ...style, text: node.nodeValue });
-          }
+          if (node.nodeValue) outRuns.push({ ...style, text: node.nodeValue });
           return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const tag = node.tagName.toUpperCase();
+        if (tag === "BR") {
+          outRuns.push({ breakLine: true });
+          return;
+        }
         const next = { ...style };
-
-        if (tag === "B" || tag === "STRONG" || /^H[1-6]$/.test(tag)) next.bold = true;
+        if (tag === "B" || tag === "STRONG") next.bold = true;
         if (tag === "I" || tag === "EM") next.italic = true;
-        if (headingSizes[tag]) next.size = headingSizes[tag];
         if (tag === "CODE" || tag === "PRE") next.family = "Courier";
 
         const st = node.getAttribute("style") || "";
         const colM = st.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i);
         const szM = st.match(/font-size\s*:\s*([\d.]+)(pt|px)?/i);
         const famM = st.match(/font-family\s*:\s*([^;]+)/i);
-        if (colM) {
-          const parsed = parseCssColor(colM[1]);
-          if (parsed) next.color = parsed;
-        }
-        if (szM) {
-          const v = parseFloat(szM[1]);
-          next.size = szM[2] === "px" ? v * 0.75 : v;
-        }
+        if (colM) { const c = parseCssColor(colM[1]); if (c) next.color = c; }
+        if (szM) { const v = parseFloat(szM[1]); next.size = szM[2] === "px" ? v * 0.75 : v; }
         if (famM) next.family = famM[1].replace(/['"]/g, "");
 
-        if (tag === "BR") {
-          runs.push({ breakLine: true, gap: 0 });
+        for (const ch of node.childNodes) collectRuns(ch, next, outRuns);
+      }
+
+      function walkBlocks(node, listCtx) {
+        if (node.nodeType !== Node.ELEMENT_NODE) return;
+        const tag = node.tagName.toUpperCase();
+
+        if (tag === "UL" || tag === "OL") {
+          const nextCtx = {
+            type: tag === "OL" ? "ol" : "ul",
+            depth: (listCtx?.depth || 0) + 1,
+            index: 0
+          };
+          for (const ch of node.childNodes) walkBlocks(ch, nextCtx);
           return;
         }
 
-        const isBlock = /^(P|DIV|H[1-6]|LI|TR|BLOCKQUOTE|PRE)$/.test(tag);
-        if (isBlock && runs.length && !runs[runs.length - 1].breakLine) {
-          runs.push({ breakLine: true, gap: 0 });
+        if (/^(P|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(tag)) {
+          const hasNestedBlock = [...node.children].some(c => /^(P|UL|OL|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(c.tagName.toUpperCase()));
+          if (tag === "DIV" && hasNestedBlock) {
+            for (const ch of node.childNodes) walkBlocks(ch, listCtx);
+            return;
+          }
+
+          const spMeta = xmlSpacings[pIndex++] || {};
+          const baseSize = headingSizes[tag] || 11;
+          const isBold = /^H[1-6]$/.test(tag);
+          const runs = [];
+          collectRuns(node, { size: baseSize, bold: isBold, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] }, runs);
+
+          let bullet = null;
+          let indentPt = 0;
+          if (tag === "LI" && listCtx) {
+            listCtx.index += 1;
+            const depth = listCtx.depth;
+            indentPt = depth * 18;
+            if (listCtx.type === "ol") {
+              bullet = `${listCtx.index}.`;
+            } else {
+              bullet = depth === 1 ? "•" : depth === 2 ? "◦" : "▪";
+            }
+          } else if (spMeta.isNum) {
+            indentPt = (spMeta.ilvl + 1) * 18;
+            bullet = spMeta.ilvl === 0 ? "•" : "◦";
+          }
+
+          const hasContent = runs.some(r => r.breakLine || (r.text && r.text.trim().length > 0));
+          if (hasContent) {
+            blocks.push({
+              runs,
+              size: baseSize,
+              bold: isBold,
+              italic: false,
+              family: "Helvetica",
+              color: [0.08, 0.1, 0.15],
+              beforePt: spMeta.beforePt ?? (/^H[1-6]$/.test(tag) ? 8 : 0),
+              afterPt: spMeta.afterPt ?? (/^H[1-6]$/.test(tag) ? 6 : 6),
+              lineHeightPt: spMeta.lineHeightPt || null,
+              bullet,
+              indentPt
+            });
+          }
+          return;
         }
 
-        const prefix = tag === "LI" ? "• " : "";
-        if (prefix) runs.push({ ...next, text: prefix });
-
-        for (const ch of node.childNodes) walk(ch, next);
-
-        if (isBlock) {
-          runs.push({ breakLine: true, gap: /^H[1-6]$/.test(tag) ? 4 : 2 });
-        }
+        for (const ch of node.childNodes) walkBlocks(ch, listCtx);
       }
 
-      walk(container, { size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] });
-      return runs;
+      for (const ch of container.childNodes) walkBlocks(ch, null);
+      return blocks;
     }
 
-    function plainTextToRuns(txt) {
-      const runs = [];
-      const lines = (txt || "").split(/\r?\n/);
-      lines.forEach((ln, idx) => {
-        runs.push({ text: ln, size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] });
-        if (idx < lines.length - 1) runs.push({ breakLine: true, gap: 0 });
-      });
-      return runs;
+    function plainTextToBlocks(txt) {
+      return (txt || "").split(/\r?\n/).map(ln => ({
+        runs: [{ text: ln, size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] }],
+        size: 11, bold: false, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15],
+        beforePt: 0, afterPt: 6, lineHeightPt: null, bullet: null, indentPt: 0
+      }));
     }
 
     async function imgToPdf(file) {
@@ -275,10 +401,10 @@
       $("ocrBtn").disabled = !/\.(png|jpg|jpeg|pdf)$/.test(n);
       if (n.endsWith(".pdf")) S.bytes = new Uint8Array(await file.arrayBuffer());
       else if (/\.(png|jpg|jpeg)$/.test(n)) S.bytes = await imgToPdf(file);
-      else if (n.endsWith(".docx") && window.mammoth) S.bytes = await buildFormattedPdf(await docxToRuns(file));
+      else if (n.endsWith(".docx") && window.mammoth) S.bytes = await buildFormattedPdf(await docxToBlocks(file));
       else {
         const raw = (await file.text()).replace(/<[^>]+>/g, " ");
-        S.bytes = await buildFormattedPdf(plainTextToRuns(raw));
+        S.bytes = await buildFormattedPdf(plainTextToBlocks(raw));
       }
       $("openEditBtn").disabled=false; $("vEdit").disabled=false;
       $("status").textContent = "Ready to convert, OCR, or edit.";
@@ -396,7 +522,7 @@
       $("status").textContent="Running OCR...";
       const w=await Tesseract.createWorker("eng",1,{logger:m=>{if(m.status==="recognizing text")$("status").textContent=`OCR ${Math.round(m.progress*100)}%`;}});
       const {data}=await w.recognize(S.file); await w.terminate();
-      S.bytes=await buildFormattedPdf(plainTextToRuns(data.text||"")); S.pg=1;
+      S.bytes=await buildFormattedPdf(plainTextToBlocks(data.text||"")); S.pg=1;
       $("status").textContent="OCR complete. Open Editor to edit."; toast("OCR done");
     });
     $("openEditBtn").addEventListener("click",()=>{show("e");render();});
