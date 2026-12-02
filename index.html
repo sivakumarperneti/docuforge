@@ -321,32 +321,32 @@
       }));
     }
 
-    // --- PDF TO WORD (.DOCX & .DOC) EXTRACTION WITH FORMATTING, SPACING, BULLETS & COLORS ---
+    // --- COORDINATE-PRESERVING PDF TO DOCX / DOC ---
     function samplePixelHex(ctx, x, y, w, h) {
       try {
         const sx = Math.max(0, Math.min(ctx.canvas.width - 1, Math.round(x + Math.min(w, 6))));
         const sy = Math.max(0, Math.min(ctx.canvas.height - 1, Math.round(y + h * 0.55)));
-        const d = ctx.getImageData(sx, sy, 3, 3).data;
+        const d = ctx.getImageData(sx, sy, 4, 4).data;
         let r=0, g=0, b=0, n=0;
         for (let i=0; i<d.length; i+=4) {
-          // Prefer darker/colored ink pixels over white background
           const lum = d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114;
-          if (lum < 235) { r+=d[i]; g+=d[i+1]; b+=d[i+2]; n++; }
+          if (lum < 232) { r+=d[i]; g+=d[i+1]; b+=d[i+2]; n++; }
         }
         if (n > 0) return toHex2(r/n) + toHex2(g/n) + toHex2(b/n);
       } catch (_) {}
       return "141824";
     }
 
-    async function pdfToWordParagraphs(pdfBytes) {
+    async function pdfToPositionedPages(pdfBytes) {
       const pdf = await pdfjsLib.getDocument({ data: pdfBytes.slice() }).promise;
-      const outParas = [];
+      const pagesOut = [];
       const tempCvs = document.createElement("canvas");
       const tempCtx = tempCvs.getContext("2d", { willReadFrequently: true });
 
       for (let p = 1; p <= pdf.numPages; p++) {
         const page = await pdf.getPage(p);
         const vp = page.getViewport({ scale: 1.5 });
+        const rawVp = page.getViewport({ scale: 1.0 });
         tempCvs.width = vp.width;
         tempCvs.height = vp.height;
         await page.render({ canvasContext: tempCtx, viewport: vp }).promise;
@@ -360,117 +360,100 @@
           const fontPt = Math.max(7, Math.min(36, Math.round((fhPx / 1.5) * 10) / 10));
           const xPx = tx[4];
           const yPx = tx[5] - fhPx;
-          const wPx = Math.max(8, it.width * vp.scale);
+          const wPx = Math.max(10, it.width * vp.scale);
           const fn = (it.fontName || "").toLowerCase();
           const bold = fn.includes("bold") || fn.includes("black") || fn.includes("heavy") || fn.includes("semibold") || fn.includes("demi");
           const italic = fn.includes("italic") || fn.includes("oblique") || fn.includes("slant");
           const colorHex = samplePixelHex(tempCtx, xPx, yPx, wPx, fhPx);
-          items.push({ str: it.str, xPx, yPx, wPx, fhPx, fontPt, bold, italic, family: wordFontName(fn), colorHex });
-        }
-
-        // Group into horizontal lines by yPx proximity
-        items.sort((a, b) => a.yPx - b.yPx || a.xPx - b.xPx);
-        const lines = [];
-        for (const it of items) {
-          const lastLine = lines[lines.length - 1];
-          const tol = Math.max(4, (lastLine?.fhPx || it.fhPx) * 0.45);
-          if (lastLine && Math.abs(it.yPx - lastLine.yPx) <= tol) {
-            lastLine.items.push(it);
-            lastLine.fhPx = Math.max(lastLine.fhPx, it.fhPx);
-          } else {
-            lines.push({ yPx: it.yPx, fhPx: it.fhPx, items: [it] });
-          }
-        }
-
-        for (let i = 0; i < lines.length; i++) {
-          const ln = lines[i];
-          ln.items.sort((a, b) => a.xPx - b.xPx);
-          // Join adjacent items with space if gap is noticeable
-          const runs = [];
-          for (let j = 0; j < ln.items.length; j++) {
-            const cur = ln.items[j];
-            const prev = ln.items[j - 1];
-            let txt = cur.str;
-            if (prev) {
-              const gapPx = cur.xPx - (prev.xPx + prev.wPx);
-              if (gapPx > cur.fhPx * 0.22 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) {
-                txt = " " + txt;
-              }
-            }
-            const lastR = runs[runs.length - 1];
-            if (lastR && lastR.bold===cur.bold && lastR.italic===cur.italic && lastR.fontPt===cur.fontPt && lastR.family===cur.family && lastR.colorHex===cur.colorHex) {
-              lastR.text += txt;
-            } else {
-              runs.push({ text: txt, bold: cur.bold, italic: cur.italic, fontPt: cur.fontPt, family: cur.family, colorHex: cur.colorHex });
-            }
-          }
-
-          const fullLineText = runs.map(r => r.text).join("").trim();
-          const bulletMatch = fullLineText.match(/^([•◦▪●▸\-*]|(\d+\.))\s+(.*)$/);
-          let isBullet = false, isOrdered = false, indentTwips = 0;
-          if (bulletMatch) {
-            isBullet = true;
-            isOrdered = /^\d+\.$/.test(bulletMatch[1]);
-            indentTwips = 360 + Math.max(0, Math.round((ln.items[0].xPx - 60) / 24)) * 360;
-            // Strip leading marker from first run so Word list/indent handles it cleanly
-            const markerLen = fullLineText.length - bulletMatch[3].length;
-            let rem = markerLen;
-            for (const r of runs) {
-              if (rem <= 0) break;
-              if (r.text.length <= rem) { rem -= r.text.length; r.text = ""; }
-              else { r.text = r.text.slice(rem); rem = 0; }
-            }
-          }
-
-          // Compute line and paragraph spacing in points (scale 1.5 -> divide by 1.5)
-          const nextLine = lines[i + 1];
-          const prevLine = lines[i - 1];
-          const lineStepPt = nextLine ? Math.max(8, ((nextLine.yPx - ln.yPx) / 1.5)) : Math.max(12, (ln.fhPx / 1.5) * 1.25);
-          const prevStepPt = prevLine ? ((ln.yPx - prevLine.yPx) / 1.5) : 0;
-          const isNewPara = !prevLine || prevStepPt > (ln.fhPx / 1.5) * 1.65 || isBullet;
-          const beforePt = i === 0 && p > 1 ? 12 : (isNewPara && prevStepPt > (ln.fhPx / 1.5) * 1.5 ? Math.min(24, Math.max(6, Math.round(prevStepPt - (ln.fhPx / 1.5) * 1.2))) : 0);
-          const afterPt = isNewPara ? 6 : 2;
-
-          outParas.push({
-            runs: runs.filter(r => r.text.length > 0),
-            isBullet, isOrdered, indentTwips,
-            beforeTwips: Math.round(beforePt * 20),
-            afterTwips: Math.round(afterPt * 20),
-            lineTwips: Math.round(lineStepPt * 20)
+          items.push({
+            str: it.str,
+            xPt: Math.max(0, xPx / 1.5),
+            yPt: Math.max(0, yPx / 1.5),
+            wPt: Math.max(12, wPx / 1.5),
+            fhPt: fontPt,
+            bold, italic,
+            family: wordFontName(fn),
+            colorHex
           });
         }
+
+        // Group items on the same horizontal line within the same column region
+        items.sort((a, b) => a.yPt - b.yPt || a.xPt - b.xPt);
+        const lines = [];
+        for (const it of items) {
+          const last = lines[lines.length - 1];
+          const sameY = last && Math.abs(it.yPt - last.yPt) <= Math.max(3, last.fhPt * 0.4);
+          // Avoid joining left-column text with right-column text across a wide gap (> 45pt)
+          const lastRight = last ? last.xPt + last.wPt : 0;
+          const sameCol = last && (it.xPt - lastRight) < 45;
+          if (sameY && sameCol) {
+            const gapPt = it.xPt - lastRight;
+            const sep = (gapPt > it.fhPt * 0.22 && !last.text.endsWith(" ") && !it.str.startsWith(" ")) ? " " : "";
+            last.text += sep + it.str;
+            last.wPt = Math.max(last.wPt, (it.xPt + it.wPt) - last.xPt);
+            last.runs.push({ text: sep + it.str, bold: it.bold, italic: it.italic, fontPt: it.fontPt, family: it.family, colorHex: it.colorHex });
+          } else {
+            lines.push({
+              xPt: it.xPt, yPt: it.yPt, wPt: it.wPt, fhPt: it.fhPt,
+              text: it.str,
+              runs: [{ text: it.str, bold: it.bold, italic: it.italic, fontPt: it.fontPt, family: it.family, colorHex: it.colorHex }]
+            });
+          }
+        }
+
+        pagesOut.push({
+          pageNum: p,
+          widthPt: rawVp.width,
+          heightPt: rawVp.height,
+          lines
+        });
       }
-      return outParas;
+      return pagesOut;
     }
 
     async function pdfToDocxBytes(pdfBytes) {
-      const paras = await pdfToWordParagraphs(pdfBytes);
-      const bodyXml = paras.map(p => {
-        const pPrParts = [
-          `<w:spacing w:before="${p.beforeTwips}" w:after="${p.afterTwips}" w:line="${p.lineTwips}" w:lineRule="auto"/>`
-        ];
-        if (p.isBullet) {
-          pPrParts.push(`<w:ind w:left="${p.indentTwips}" w:hanging="240"/>`);
+      const pages = await pdfToPositionedPages(pdfBytes);
+      const bodyParts = [];
+
+      pages.forEach((pg, pIdx) => {
+        const pgWidthTwips = Math.round(pg.widthPt * 20);
+        const pgHeightTwips = Math.round(pg.heightPt * 20);
+        if (pIdx > 0) {
+          bodyParts.push(`<w:p><w:r><w:br w:type="page"/></w:r></w:p>`);
         }
-        const pPr = `<w:pPr>${pPrParts.join("")}</w:pPr>`;
-        const runsXml = p.runs.map((r, idx) => {
-          const prefix = (idx === 0 && p.isBullet) ? (p.isOrdered ? "• " : "• ") : "";
-          const halfPts = Math.round((r.fontPt || 11) * 2);
-          const rPr = [
-            `<w:rFonts w:ascii="${xmlEsc(r.family)}" w:hAnsi="${xmlEsc(r.family)}"/>`,
-            r.bold ? `<w:b/>` : "",
-            r.italic ? `<w:i/>` : "",
-            `<w:color w:val="${r.colorHex || "141824"}"/>`,
-            `<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`
-          ].filter(Boolean).join("");
-          return `<w:r><w:rPr>${rPr}</w:rPr><w:t xml:space="preserve">${xmlEsc(prefix + r.text)}</w:t></w:r>`;
-        }).join("");
-        return `<w:p>${pPr}${runsXml}</w:p>`;
-      }).join("");
+
+        pg.lines.forEach((ln, lIdx) => {
+          const leftTwips = Math.round(ln.xPt * 20);
+          const topTwips = Math.round(ln.yPt * 20);
+          const boxWTwips = Math.round(Math.max(40, ln.wPt + 12) * 20);
+          const boxHTwips = Math.round(Math.max(14, ln.fhPt * 1.45) * 20);
+          const lineTwips = Math.round(Math.max(12, ln.fhPt * 1.25) * 20);
+
+          const runsXml = ln.runs.map(r => {
+            const halfPts = Math.round((r.fontPt || 11) * 2);
+            const rPr = [
+              `<w:rFonts w:ascii="${xmlEsc(r.family)}" w:hAnsi="${xmlEsc(r.family)}"/>`,
+              r.bold ? `<w:b/>` : "",
+              r.italic ? `<w:i/>` : "",
+              `<w:color w:val="${r.colorHex || "141824"}"/>`,
+              `<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`
+            ].filter(Boolean).join("");
+            return `<w:r><w:rPr>${rPr}</w:rPr><w:t xml:space="preserve">${xmlEsc(r.text)}</w:t></w:r>`;
+          }).join("");
+
+          // Anchored Word text box preserving exact (x, y) position, columns, fonts, and colors
+          const anchorXml = `<w:p><w:r><w:pict><v:rect id="tb_${pIdx}_${lIdx}" style="position:absolute;margin-left:${leftTwips}twips;margin-top:${topTwips}twips;width:${boxWTwips}twips;height:${boxHTwips}twips;mso-position-horizontal:absolute;mso-position-horizontal-relative:page;mso-position-vertical:absolute;mso-position-vertical-relative:page;mso-wrap-style:none" filled="f" stroked="f"><v:textbox inset="0,0,0,0"><w:txbxContent><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="${lineTwips}" w:lineRule="exact"/></w:pPr>${runsXml}</w:p></w:txbxContent></v:textbox></v:rect></w:pict></w:r></w:p>`;
+          bodyParts.push(anchorXml);
+        });
+
+        if (pIdx === pages.length - 1) {
+          bodyParts.push(`<w:sectPr><w:pgSz w:w="${pgWidthTwips}" w:h="${pgHeightTwips}"/><w:pgMar w:top="0" w:right="0" w:bottom="0" w:left="0"/></w:sectPr>`);
+        }
+      });
 
       const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:body>${bodyXml}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1080" w:right="1080" w:bottom="1080" w:left="1080"/></w:sectPr></w:body>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml">
+  <w:body>${bodyParts.join("")}</w:body>
 </w:document>`;
 
       const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -493,28 +476,27 @@
     }
 
     async function pdfToDocHtmlBytes(pdfBytes) {
-      const paras = await pdfToWordParagraphs(pdfBytes);
-      const htmlParas = paras.map(p => {
-        const marginTop = (p.beforeTwips / 20).toFixed(1);
-        const marginBottom = (p.afterTwips / 20).toFixed(1);
-        const lineHeight = (p.lineTwips / 20).toFixed(1);
-        const padLeft = p.isBullet ? (p.indentTwips / 20).toFixed(1) : "0";
-        const spans = p.runs.map((r, idx) => {
-          const lead = (idx === 0 && p.isBullet) ? "• " : "";
-          const style = [
-            `font-family:'${xmlEsc(r.family)}',sans-serif`,
-            `font-size:${r.fontPt}pt`,
-            `color:#${r.colorHex || "141824"}`,
-            r.bold ? "font-weight:bold" : "",
-            r.italic ? "font-style:italic" : ""
-          ].filter(Boolean).join(";");
-          return `<span style="${style}">${xmlEsc(lead + r.text)}</span>`;
-        }).join("");
-        return `<p style="margin:${marginTop}pt 0 ${marginBottom}pt ${padLeft}pt;line-height:${lineHeight}pt;">${spans}</p>`;
+      const pages = await pdfToPositionedPages(pdfBytes);
+      const pageDivs = pages.map((pg, idx) => {
+        const breakStyle = idx > 0 ? "page-break-before:always;" : "";
+        const nodes = pg.lines.map(ln => {
+          const spans = ln.runs.map(r => {
+            const st = [
+              `font-family:'${xmlEsc(r.family)}',sans-serif`,
+              `font-size:${r.fontPt}pt`,
+              `color:#${r.colorHex || "141824"}`,
+              r.bold ? "font-weight:bold" : "",
+              r.italic ? "font-style:italic" : ""
+            ].filter(Boolean).join(";");
+            return `<span style="${st}">${xmlEsc(r.text)}</span>`;
+          }).join("");
+          return `<div style="position:absolute;left:${ln.xPt.toFixed(1)}pt;top:${ln.yPt.toFixed(1)}pt;line-height:${(ln.fhPt*1.25).toFixed(1)}pt;white-space:pre;">${spans}</div>`;
+        }).join("\n");
+        return `<div style="position:relative;width:${pg.widthPt.toFixed(1)}pt;height:${pg.heightPt.toFixed(1)}pt;${breakStyle}">${nodes}</div>`;
       }).join("\n");
 
       const docHtml = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-<head><meta charset="utf-8"/></head><body>${htmlParas}</body></html>`;
+<head><meta charset="utf-8"/></head><body style="margin:0;padding:0;">${pageDivs}</body></html>`;
       return new TextEncoder().encode(docHtml);
     }
 
