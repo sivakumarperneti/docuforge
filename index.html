@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DocuForge Studio — Document Converter, OCR & PDF Editor</title>
+  <meta name="description" content="Convert documents, run OCR on scanned files, and edit PDF text and layouts directly in your browser." />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --surface: rgba(20, 28, 48, 0.78);
+      --surface-solid: #141c30;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+    }
+
+    body.light {
+      --bg: #f1f5f9;
+      --surface: rgba(255, 255, 255, 0.85);
+      --surface-solid: #ffffff;
+      --border: rgba(15, 23, 42, 0.12);
+      --text: #0f172a;
+      --muted: #475569;
+      --accent: #0284c7;
+      --accent-2: #4f46e5;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+      background: radial-gradient(circle at top left, rgba(56, 189, 248, 0.14), transparent 40%),
+                  radial-gradient(circle at bottom right, rgba(129, 140, 248, 0.14), transparent 40%),
+                  var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 24px;
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .badge {
+      font-size: 0.72rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+    }
+
+    .nav-actions {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    button, .btn {
+      border: 1px solid var(--border);
+      background: var(--surface-solid);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.88rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: 0.15s ease;
+    }
+
+    button:hover, .btn:hover {
+      border-color: var(--accent);
+    }
+
+    button.primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      color: #ffffff;
+      border: none;
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .container {
+      max-width: 1160px;
+      margin: 28px auto;
+      padding: 0 20px;
+    }
+
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .card {
+      background: var(--surface);
+      backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 24px;
+      margin-bottom: 20px;
+    }
+
+    .dropzone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 40px 20px;
+      border: 2px dashed var(--border);
+      border-radius: 16px;
+      text-align: center;
+      cursor: pointer;
+    }
+
+    .dropzone:hover { border-color: var(--accent); }
+    .muted { color: var(--muted); font-size: 0.9rem; }
+
+    .actions-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+    }
+
+    .progress-wrap {
+      margin-top: 14px;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.2);
+      overflow: hidden;
+      display: none;
+    }
+
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--accent-2));
+      transition: width 0.2s ease;
+    }
+
+    .editor-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 16px;
+    }
+
+    .editor-toolbar button.active-tool {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+
+    .page-stage-wrap {
+      position: relative;
+      display: inline-block;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: #ffffff;
+    }
+
+    .span-layer {
+      position: absolute;
+      inset: 0;
+    }
+
+    .text-span {
+      position: absolute;
+      cursor: pointer;
+      border: 1px dashed transparent;
+      color: transparent;
+      user-select: none;
+    }
+
+    .text-span:hover {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.12);
+    }
+
+    .inline-editor {
+      position: absolute;
+      z-index: 30;
+      min-width: 140px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 2px solid var(--accent);
+      background: #ffffff;
+      color: #0f172a;
+      outline: none;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      z-index: 50;
+      background: var(--surface-solid);
+      color: var(--text);
+      border: 1px solid var(--accent);
+      padding: 10px 16px;
+      border-radius: 12px;
+      font-size: 0.88rem;
+      opacity: 0;
+      transform: translateY(10px);
+      transition: 0.2s ease;
+      pointer-events: none;
+    }
+
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>DocuForge Studio</span>
+      <span class="badge">Browser-Native</span>
+    </div>
+    <div class="nav-actions">
+      <button id="viewConvertBtn" class="primary">1. Convert & OCR</button>
+      <button id="viewEditorBtn" disabled>2. PDF Editor</button>
+      <button id="themeToggleBtn">Theme</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="convertView" class="view active">
+      <div class="card">
+        <label class="dropzone" for="fileInput">
+          <strong>Click to choose a file or drag & drop here</strong>
+          <span class="muted">Supports PDF, DOC, DOCX, TXT, PNG, and JPG</span>
+          <span id="selectedFileLabel" class="muted">No file selected</span>
+        </label>
+        <input id="fileInput" type="file" accept=".pdf,.doc,.docx,.txt,.png,.jpg,.jpeg" hidden />
+
+        <div class="actions-row">
+          <button id="convertToPdfBtn" disabled>Convert to PDF</button>
+          <button id="extractTextBtn" disabled>Export Text (.txt)</button>
+          <button id="runOcrBtn" disabled>Run OCR to Editable PDF</button>
+          <button id="openEditorBtn" class="primary" disabled>Open in PDF Editor →</button>
+        </div>
+
+        <div id="progressWrap" class="progress-wrap">
+          <div id="progressBar" class="progress-bar"></div>
+        </div>
+        <p id="statusText" class="muted" style="margin-top: 10px;">Ready.</p>
+      </div>
+    </section>
+
+    <section id="editorView" class="view">
+      <div class="card">
+        <div class="editor-toolbar">
+          <button id="toolEditBtn" class="active-tool">Edit / Replace Text</button>
+          <button id="toolEraseBtn">Remove / Erase</button>
+          <button id="toolAddBtn">Add Text</button>
+          <button id="undoBtn" disabled>Undo</button>
+          <button id="downloadPdfBtn" class="primary" disabled>Download Edited PDF</button>
+        </div>
+
+        <div id="stageContainer">
+          <div class="page-stage-wrap" id="pageStageWrap">
+            <canvas id="pdfCanvas"></canvas>
+            <div id="spanLayer" class="span-layer"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    pdfjsLib.GlobalWorkerOptions.workerSrc =
+      "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+    const state = {
+      file: null,
+      pdfBytes: null,
+      pageNum: 1,
+      viewport: null,
+      tool: "edit",
+      edits: [],
+      history: []
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function notify(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(notify._t);
+      notify._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function setProgress(pct, label) {
+      $("progressWrap").style.display = pct > 0 && pct < 100 ? "block" : "none";
+      $("progressBar").style.width = `${pct}%`;
+      if (label) $("statusText").textContent = label;
+    }
+
+    function switchView(name) {
+      $("convertView").classList.toggle("active", name === "convert");
+      $("editorView").classList.toggle("active", name === "editor");
+      $("viewConvertBtn").classList.toggle("primary", name === "convert");
+      $("viewEditorBtn").classList.toggle("primary", name === "editor");
+    }
+
+    async function textToPdfBytes(text) {
+      const { PDFDocument, StandardFonts, rgb } = PDFLib;
+      const doc = await PDFDocument.create();
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      const lines = (text || "").split(/\r?\n/);
+      let page = doc.addPage([595, 842]);
+      let y = 790;
+
+      for (const rawLine of lines) {
+        const wrapped = rawLine.match(/.{1,85}(\s|$)/g) || [""];
+        for (const chunk of wrapped) {
+          if (y < 50) {
+            page = doc.addPage([595, 842]);
+            y = 790;
+          }
+          page.drawText(chunk.trimEnd(), {
+            x: 45,
+            y,
+            size: 11,
+            font,
+            color: rgb(0.1, 0.12, 0.16)
+          });
+          y -= 18;
+        }
+      }
+      return await doc.save();
+    }
+
+    async function imageToPdfBytes(file) {
+      const { PDFDocument } = PDFLib;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const doc = await PDFDocument.create();
+      const isPng = file.type === "image/png" || file.name.toLowerCase().endsWith(".png");
+      const img = isPng ? await doc.embedPng(bytes) : await doc.embedJpg(bytes);
+      const page = doc.addPage([img.width, img.height]);
+      page.drawImage(img, { x: 0, y: 0, width: img.width, height: img.height });
+      return await doc.save();
+    }
+
+    function downloadBytes(bytes, filename, mime = "application/pdf") {
+      const blob = new Blob([bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function handleFile(file) {
+      if (!file) return;
+      state.file = file;
+      state.edits = [];
+      state.history = [];
+      $("selectedFileLabel").textContent = `${file.name} (${Math.round(file.size / 1024)} KB)`;
+
+      const lower = file.name.toLowerCase();
+      $("convertToPdfBtn").disabled = false;
+      $("extractTextBtn").disabled = false;
+      $("runOcrBtn").disabled = !(lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".pdf"));
+
+      if (lower.endsWith(".pdf")) {
+        state.pdfBytes = new Uint8Array(await file.arrayBuffer());
+        $("openEditorBtn").disabled = false;
+        $("viewEditorBtn").disabled = false;
+        setProgress(0, "PDF loaded. Ready to edit or run OCR.");
+      } else if (lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg")) {
+        state.pdfBytes = await imageToPdfBytes(file);
+        $("openEditorBtn").disabled = false;
+        $("viewEditorBtn").disabled = false;
+        setProgress(0, "Image wrapped into PDF. Run OCR for editable text or open editor.");
+      } else {
+        const raw = await file.text();
+        const cleaned = raw.replace(/<[^>]+>/g, " ").replace(/[^\x20-\x7E\r\n]/g, " ");
+        state.pdfBytes = await textToPdfBytes(cleaned);
+        $("openEditorBtn").disabled = false;
+        $("viewEditorBtn").disabled = false;
+        setProgress(0, "Document converted to working PDF.");
+      }
+      notify(`Loaded ${file.name}`);
+    }
+
+    async function renderEditorPage() {
+      if (!state.pdfBytes) return;
+      const loadingTask = pdfjsLib.getDocument({ data: state.pdfBytes.slice() });
+      const pdf = await loadingTask.promise;
+      const page = await pdf.getPage(state.pageNum);
+      const viewport = page.getViewport({ scale: 1.3 });
+      state.viewport = viewport;
+
+      const canvas = $("pdfCanvas");
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      const ctx = canvas.getContext("2d");
+      await page.render({ canvasContext: ctx, viewport }).promise;
+
+      for (const edit of state.edits) {
+        if (edit.pageNum !== state.pageNum) continue;
+        const rect = viewport.convertToViewportRectangle([
+          edit.ptX,
+          edit.ptY,
+          edit.ptX + edit.ptW,
+          edit.ptY + edit.ptH
+        ]);
+        const x = Math.min(rect[0], rect[2]);
+        const y = Math.min(rect[1], rect[3]);
+        const w = Math.abs(rect[2] - rect[0]);
+        const h = Math.abs(rect[3] - rect[1]);
+
+        if (edit.type === "erase" || edit.type === "replace") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(x, y, w, h);
+        }
+        if (edit.type === "replace" || edit.type === "add") {
+          ctx.fillStyle = "#0f172a";
+          ctx.font = `${Math.max(10, Math.round(edit.fontSize * 1.3))}px Helvetica, Arial, sans-serif`;
+          ctx.fillText(edit.text, x + 2, y + h - 4);
+        }
+      }
+
+      const textContent = await page.getTextContent();
+      const spanLayer = $("spanLayer");
+      spanLayer.style.width = `${viewport.width}px`;
+      spanLayer.style.height = `${viewport.height}px`;
+      spanLayer.innerHTML = "";
+
+      for (const item of textContent.items) {
+        if (!item.str || !item.str.trim()) continue;
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const fontHeight = Math.hypot(tx[2], tx[3]) || 12;
+        const left = tx[4];
+        const top = tx[5] - fontHeight;
+        const width = Math.max(18, item.width * viewport.scale);
+
+        const div = document.createElement("div");
+        div.className = "text-span";
+        div.style.left = `${left}px`;
+        div.style.top = `${top}px`;
+        div.style.width = `${width}px`;
+        div.style.height = `${fontHeight * 1.15}px`;
+        div.title = item.str;
+
+        div.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const pt = viewport.convertToPdfPoint(left, top + fontHeight * 1.15);
+          const ptEnd = viewport.convertToPdfPoint(left + width, top);
+          const ptX = Math.min(pt[0], ptEnd[0]);
+          const ptY = Math.min(pt[1], ptEnd[1]);
+          const ptW = Math.max(16, Math.abs(ptEnd[0] - pt[0]));
+          const ptH = Math.max(10, Math.abs(ptEnd[1] - pt[1]));
+
+          if (state.tool === "erase") {
+            state.history.push(JSON.stringify(state.edits));
+            state.edits.push({ pageNum: state.pageNum, type: "erase", ptX, ptY, ptW, ptH });
+            $("undoBtn").disabled = false;
+            $("downloadPdfBtn").disabled = false;
+            renderEditorPage();
+            notify("Removed text block");
+          } else if (state.tool === "edit") {
+            openInlineInput(left, top, item.str, ptX, ptY, ptW, ptH, fontHeight / 1.3);
+          }
+        });
+
+        spanLayer.appendChild(div);
+      }
+    }
+
+    function openInlineInput(left, top, initialValue, ptX, ptY, ptW, ptH, fontSize) {
+      document.querySelectorAll(".inline-editor").forEach((n) => n.remove());
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "inline-editor";
+      input.value = initialValue;
+      input.style.left = `${left}px`;
+      input.style.top = `${top}px`;
+
+      const commit = () => {
+        const nextText = input.value.trim();
+        input.remove();
+        if (!nextText || nextText === initialValue) return;
+        state.history.push(JSON.stringify(state.edits));
+        state.edits.push({
+          pageNum: state.pageNum,
+          type: "replace",
+          text: nextText,
+          ptX,
+          ptY,
+          ptW: Math.max(ptW, nextText.length * fontSize * 0.55),
+          ptH,
+          fontSize
+        });
+        $("undoBtn").disabled = false;
+        $("downloadPdfBtn").disabled = false;
+        renderEditorPage();
+        notify("Updated text");
+      };
+
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") commit();
+        if (e.key === "Escape") input.remove();
+      });
+      input.addEventListener("blur", commit);
+
+      $("spanLayer").appendChild(input);
+      input.focus();
+      input.select();
+    }
+
+    $("spanLayer").addEventListener("click", (e) => {
+      if (state.tool !== "add" || !state.viewport || e.target !== $("spanLayer")) return;
+      const rect = $("spanLayer").getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const pt = state.viewport.convertToPdfPoint(x, y + 14);
+      const text = prompt("Enter text to add:");
+      if (!text) return;
+      state.history.push(JSON.stringify(state.edits));
+      state.edits.push({
+        pageNum: state.pageNum,
+        type: "add",
+        text,
+        ptX: pt[0],
+        ptY: pt[1],
+        ptW: text.length * 6,
+        ptH: 14,
+        fontSize: 12
+      });
+      $("undoBtn").disabled = false;
+      $("downloadPdfBtn").disabled = false;
+      renderEditorPage();
+      notify("Added text");
+    });
+
+    $("fileInput").addEventListener("change", (e) => handleFile(e.target.files[0]));
+
+    const dz = document.querySelector(".dropzone");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.style.borderColor = "var(--accent)"; });
+    dz.addEventListener("dragleave", () => { dz.style.borderColor = "var(--border)"; });
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.style.borderColor = "var(--border)";
+      if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+    });
+
+    $("convertToPdfBtn").addEventListener("click", () => {
+      if (!state.pdfBytes) return;
+      const outName = (state.file?.name || "document").replace(/\.[^.]+$/, "") + ".pdf";
+      downloadBytes(state.pdfBytes, outName, "application/pdf");
+      notify(`Downloaded ${outName}`);
+    });
+
+    $("extractTextBtn").addEventListener("click", async () => {
+      if (!state.pdfBytes) return;
+      const pdf = await pdfjsLib.getDocument({ data: state.pdfBytes.slice() }).promise;
+      let combined = "";
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        combined += content.items.map((i) => i.str).join(" ") + "\n\n";
+      }
+      const outName = (state.file?.name || "document").replace(/\.[^.]+$/, "") + ".txt";
+      downloadBytes(new TextEncoder().encode(combined.trim()), outName, "text/plain");
+      notify(`Downloaded ${outName}`);
+    });
+
+    $("runOcrBtn").addEventListener("click", async () => {
+      if (!state.file) return;
+      setProgress(15, "Starting OCR engine...");
+      const worker = await Tesseract.createWorker("eng", 1, {
+        logger: (m) => {
+          if (m.status === "recognizing text") {
+            setProgress(20 + Math.round(m.progress * 75), `Recognizing text: ${Math.round(m.progress * 100)}%`);
+          }
+        }
+      });
+      const { data } = await worker.recognize(state.file);
+      await worker.terminate();
+      state.pdfBytes = await textToPdfBytes(data.text || "");
+      setProgress(100, "OCR complete. Open the PDF Editor to modify text.");
+      $("openEditorBtn").disabled = false;
+      $("viewEditorBtn").disabled = 
+
+Get Outlook for Android
