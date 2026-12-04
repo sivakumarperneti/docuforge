@@ -178,6 +178,27 @@
       return list;
     }
 
+    function wrapRunsToLines(runs, baseSize, maxW, getFont, fallbackStyle) {
+      const lines = [[]];
+      let curW = 0;
+
+      const pushTok = (txt, st, forceNL = false) => {
+        if (forceNL) { lines.push([]); curW = 0; return; }
+        const clean = sanitizePdfText(txt);
+        if (!clean) return;
+        for (const part of clean.split(/(\s+)/)) {
+          if (!part) continue;
+          const w = st._font.widthOfTextAtSize(part, st.size);
+          if (curW > 0 && curW + w > maxW) { lines.push([]); curW = 0; if (/^\s+$/.test(part)) continue; }
+          if (curW === 0 && /^\s+$/.test(part)) continue;
+          lines[lines.length - 1].push({ text: part, w, size: st.size, font: st._font, color: st.color });
+          curW += w;
+        }
+      };
+
+      return { lines, pushTok, baseSize, getFont, fallbackStyle };
+    }
+
     async function buildFormattedPdf(blocks) {
       const { PDFDocument, rgb } = PDFLib;
       const doc = await PDFDocument.create();
@@ -188,31 +209,96 @@
         return fontCache[key];
       };
       const pageW = 595, pageH = 842, marginX = 45, topY = 795, bottomY = 50;
+      const fullMaxW = pageW - marginX * 2;
       let page = doc.addPage([pageW, pageH]), y = topY;
       const ensureSpace = needed => { if (y - needed < bottomY) { page = doc.addPage([pageW, pageH]); y = topY; } };
 
       for (const blk of blocks) {
+        if (blk.type === "table") {
+          y -= Math.max(2, blk.beforePt ?? 4);
+          const colCount = Math.max(1, ...(blk.rows.map(r => r.cells.length)));
+          const colWidths = [];
+          for (let c = 0; c < colCount; c++) {
+            const explicitW = blk.colWidthsPt?.[c];
+            colWidths.push(explicitW ? Math.min(fullMaxW - 40, Math.max(60, explicitW)) : (fullMaxW / colCount));
+          }
+          const scaleSum = colWidths.reduce((a, b) => a + b, 0);
+          const normWidths = colWidths.map(w => (w / scaleSum) * fullMaxW);
+
+          const padX = 7, padY = 5;
+          for (const row of blk.rows) {
+            const cellLayouts = [];
+            let maxCellH = 22;
+
+            for (let c = 0; c < colCount; c++) {
+              const cell = row.cells[c] || { runs: [], isHeader: false };
+              const cellW = normWidths[c];
+              const innerW = Math.max(20, cellW - padX * 2);
+              const { lines, pushTok } = wrapRunsToLines(cell.runs, 10.5, innerW, getFont, {
+                size: 10.5, bold: cell.isHeader, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15]
+              });
+              for (const r of cell.runs) {
+                if (r.breakLine) { pushTok("", r, true); continue; }
+                const fSize = Math.max(7, Math.min(36, r.size || 10.5));
+                const isB = (r.bold ?? cell.isHeader);
+                const font = await getFont(r.family || "Helvetica", isB, !!r.italic);
+                pushTok(r.text, { size: fSize, _font: font, color: r.color || [0.08, 0.1, 0.15] }, false);
+              }
+              let h = padY * 2;
+              const lineHeights = lines.map(ln => {
+                const lh = ln.length ? Math.max(...ln.map(i => i.size * 1.32)) : 14;
+                h += lh;
+                return lh;
+              });
+              maxCellH = Math.max(maxCellH, h);
+              cellLayouts.push({ lines, lineHeights, isHeader: cell.isHeader });
+            }
+
+            ensureSpace(maxCellH + 2);
+            const rowTopY = y;
+            const rowBottomY = y - maxCellH;
+
+            let curX = marginX;
+            for (let c = 0; c < colCount; c++) {
+              const cellW = normWidths[c];
+              const cl = cellLayouts[c];
+              page.drawRectangle({
+                x: curX,
+                y: rowBottomY,
+                width: cellW,
+                height: maxCellH,
+                color: cl.isHeader ? rgb(0.94, 0.96, 0.99) : rgb(1, 1, 1),
+                borderColor: rgb(0.75, 0.78, 0.84),
+                borderWidth: 0.75
+              });
+
+              let textY = rowTopY - padY - 10;
+              cl.lines.forEach((ln, idx) => {
+                let drawX = curX + padX;
+                for (const item of ln) {
+                  page.drawText(item.text, { x: drawX, y: textY, size: item.size, font: item.font, color: rgb(...item.color) });
+                  drawX += item.w;
+                }
+                textY -= cl.lineHeights[idx];
+              });
+
+              curX += cellW;
+            }
+            y = rowBottomY;
+          }
+
+          y -= Math.max(2, blk.afterPt ?? 8);
+          continue;
+        }
+
         y -= Math.max(0, blk.beforePt ?? 0);
         ensureSpace(20);
         const baseSize = Math.max(7, Math.min(36, blk.size || 11));
         const indentX = marginX + (blk.indentPt || 0);
         const maxW = pageW - marginX - indentX;
-        const lines = [[]];
-        let curW = 0;
-
-        const pushTok = (txt, st, forceNL = false) => {
-          if (forceNL) { lines.push([]); curW = 0; return; }
-          const clean = sanitizePdfText(txt);
-          if (!clean) return;
-          for (const part of clean.split(/(\s+)/)) {
-            if (!part) continue;
-            const w = st._font.widthOfTextAtSize(part, st.size);
-            if (curW > 0 && curW + w > maxW) { lines.push([]); curW = 0; if (/^\s+$/.test(part)) continue; }
-            if (curW === 0 && /^\s+$/.test(part)) continue;
-            lines[lines.length - 1].push({ text: part, w, size: st.size, font: st._font, color: st.color });
-            curW += w;
-          }
-        };
+        const { lines, pushTok } = wrapRunsToLines(blk.runs, baseSize, maxW, getFont, {
+          size: baseSize, bold: blk.bold, italic: blk.italic, family: blk.family, color: blk.color
+        });
 
         for (const r of blk.runs) {
           if (r.breakLine) { pushTok("", r, true); continue; }
@@ -273,16 +359,42 @@
         for (const ch of node.childNodes) collectRuns(ch, next, outRuns);
       }
 
+      function parseTableBlock(tblEl) {
+        const rows = [];
+        const trList = [...tblEl.querySelectorAll(":scope > tr, :scope > tbody > tr, :scope > thead > tr")];
+        let maxCols = 1;
+        for (const tr of trList) {
+          const tdList = [...tr.children].filter(el => /^(TD|TH)$/i.test(el.tagName));
+          maxCols = Math.max(maxCols, tdList.length);
+          const cells = tdList.map(td => {
+            const isHeader = /^TH$/i.test(td.tagName);
+            const runs = [];
+            collectRuns(td, { size: 10.5, bold: isHeader, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15] }, runs);
+            return { runs, isHeader };
+          });
+          rows.push({ cells });
+        }
+        // Give first column a sensible default width for 2-column key/value tables (like Criteria | Details)
+        const colWidthsPt = maxCols === 2 ? [155, 350] : null;
+        return { type: "table", rows, colWidthsPt, beforePt: 4, afterPt: 8 };
+      }
+
       function walkBlocks(node, listCtx) {
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const tag = node.tagName.toUpperCase();
+
+        if (tag === "TABLE") {
+          blocks.push(parseTableBlock(node));
+          return;
+        }
+
         if (tag === "UL" || tag === "OL") {
           const nextCtx = { type: tag === "OL" ? "ol" : "ul", depth: (listCtx?.depth || 0) + 1, index: 0 };
           for (const ch of node.childNodes) walkBlocks(ch, nextCtx);
           return;
         }
         if (/^(P|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(tag)) {
-          const hasNested = [...node.children].some(c => /^(P|UL|OL|LI|H[1-6]|BLOCKQUOTE|PRE|DIV)$/.test(c.tagName.toUpperCase()));
+          const hasNested = [...node.children].some(c => /^(P|UL|OL|LI|H[1-6]|BLOCKQUOTE|PRE|DIV|TABLE)$/.test(c.tagName.toUpperCase()));
           if (tag === "DIV" && hasNested) { for (const ch of node.childNodes) walkBlocks(ch, listCtx); return; }
           const spMeta = xmlSpacings[pIndex++] || {};
           const baseSize = headingSizes[tag] || 11;
@@ -321,7 +433,7 @@
       }));
     }
 
-    // --- ACCURATE TWO-COLUMN & LINE RECONSTRUCTION FROM PDF ---
+    // --- WORD-SAFE DOCX & DOC RECONSTRUCTION FROM PDF ---
     function samplePixelHex(ctx, x, y, w, h) {
       try {
         const sx = Math.max(0, Math.min(ctx.canvas.width - 1, Math.round(x + Math.min(w, 6))));
@@ -338,18 +450,13 @@
     }
 
     function detectTwoColumnGutter(items, pageW) {
-      // Search the middle region (35%..78% of page width) for a continuous vertical whitespace channel >= 24pt wide
       if (items.length < 8) return null;
       const startX = Math.round(pageW * 0.35);
       const endX = Math.round(pageW * 0.78);
-      let bestGutterX = null;
-      let bestFreeRatio = 0;
-
+      let bestGutterX = null, bestFreeRatio = 0;
       for (let gx = startX; gx <= endX; gx += 4) {
-        // Count how many text boxes overlap the 22pt vertical strip [gx - 11, gx + 11]
         const overlapping = items.filter(it => it.xPt < (gx + 11) && (it.xPt + it.wPt) > (gx - 11));
         const freeRatio = 1 - (overlapping.length / items.length);
-        // Must have substantial items on both left and right sides
         const leftCount = items.filter(it => (it.xPt + it.wPt * 0.5) < gx).length;
         const rightCount = items.filter(it => (it.xPt + it.wPt * 0.5) >= gx).length;
         if (leftCount >= 4 && rightCount >= 3 && freeRatio >= 0.94 && freeRatio > bestFreeRatio) {
@@ -366,14 +473,10 @@
       const leftItems = items.filter(it => (it.xPt + it.wPt * 0.5) < gutterX);
       const rightItems = items.filter(it => (it.xPt + it.wPt * 0.5) >= gutterX);
       if (!leftItems.length || !rightItems.length) return [{ x0: 0, x1: pageW, items }];
-      return [
-        { x0: 0, x1: gutterX, items: leftItems },
-        { x0: gutterX, x1: pageW, items: rightItems }
-      ];
+      return [{ x0: 0, x1: gutterX, items: leftItems }, { x0: gutterX, x1: pageW, items: rightItems }];
     }
 
     function columnToParagraphs(colItems) {
-      // Sort top-to-bottom, then left-to-right, and cluster onto baselines first
       const sorted = [...colItems].sort((a, b) => a.yPt - b.yPt || a.xPt - b.xPt);
       const lines = [];
       for (const it of sorted) {
@@ -383,17 +486,11 @@
           const tol = Math.max(4.5, Math.max(cand.fhPt, it.fhPt) * 0.62);
           if (Math.abs(it.yPt - cand.yPt) <= tol) { matched = cand; break; }
         }
-        if (matched) {
-          matched.items.push(it);
-          matched.fhPt = Math.max(matched.fhPt, it.fhPt);
-        } else {
-          lines.push({ yPt: it.yPt, fhPt: it.fhPt, items: [it] });
-        }
+        if (matched) { matched.items.push(it); matched.fhPt = Math.max(matched.fhPt, it.fhPt); }
+        else { lines.push({ yPt: it.yPt, fhPt: it.fhPt, items: [it] }); }
       }
-
       lines.sort((a, b) => a.yPt - b.yPt);
       const paras = [];
-
       for (let i = 0; i < lines.length; i++) {
         const ln = lines[i];
         ln.items.sort((a, b) => a.xPt - b.xPt);
@@ -403,10 +500,7 @@
           let txt = cur.str;
           if (prev) {
             const gap = cur.xPt - (prev.xPt + prev.wPt);
-            // Only insert a space when gap is genuinely a word space (> 0.28 of font height)
-            if (gap > cur.fhPt * 0.28 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) {
-              txt = " " + txt;
-            }
+            if (gap > cur.fhPt * 0.28 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) txt = " " + txt;
           }
           const lastR = runs[runs.length - 1];
           if (lastR && lastR.bold===cur.bold && lastR.italic===cur.italic && lastR.fontPt===cur.fontPt && lastR.family===cur.family && lastR.colorHex===cur.colorHex) {
@@ -415,10 +509,8 @@
             runs.push({ text: txt, bold: cur.bold, italic: cur.italic, fontPt: cur.fontPt, family: cur.family, colorHex: cur.colorHex });
           }
         }
-
         const full = runs.map(r => r.text).join("").trim();
         if (!full) continue;
-
         const bMatch = full.match(/^([•◦▪●▸\-*]|(\d+\.))\s+(.*)$/);
         let isBullet = false, indentTwips = 0;
         if (bMatch) {
@@ -431,22 +523,16 @@
             else { r.text = r.text.slice(rem); rem = 0; }
           }
         }
-
-        const prevLn = lines[i - 1];
-        const nextLn = lines[i + 1];
+        const prevLn = lines[i - 1], nextLn = lines[i + 1];
         const gapFromPrev = prevLn ? (ln.yPt - prevLn.yPt) : 0;
         const lineStepPt = nextLn ? Math.max(9, Math.min(28, nextLn.yPt - ln.yPt)) : Math.max(12, ln.fhPt * 1.25);
         const beforePt = prevLn && gapFromPrev > ln.fhPt * 1.65 ? Math.min(22, Math.max(4, Math.round(gapFromPrev - ln.fhPt * 1.15))) : 0;
         const afterPt = isBullet ? 3 : 4;
-
         const cleanRuns = runs.filter(r => r.text.length > 0);
         if (cleanRuns.length) {
           paras.push({
-            runs: cleanRuns,
-            isBullet, indentTwips,
-            beforeTwips: Math.round(beforePt * 20),
-            afterTwips: Math.round(afterPt * 20),
-            lineTwips: Math.round(lineStepPt * 20)
+            runs: cleanRuns, isBullet, indentTwips,
+            beforeTwips: Math.round(beforePt * 20), afterTwips: Math.round(afterPt * 20), lineTwips: Math.round(lineStepPt * 20)
           });
         }
       }
@@ -454,9 +540,7 @@
     }
 
     function renderParaXml(p) {
-      const pPrParts = [
-        `<w:spacing w:before="${p.beforeTwips}" w:after="${p.afterTwips}" w:line="${p.lineTwips}" w:lineRule="auto"/>`
-      ];
+      const pPrParts = [`<w:spacing w:before="${p.beforeTwips}" w:after="${p.afterTwips}" w:line="${p.lineTwips}" w:lineRule="auto"/>`];
       if (p.isBullet) pPrParts.push(`<w:ind w:left="${p.indentTwips}" w:hanging="220"/>`);
       const runsXml = p.runs.map((r, idx) => {
         const lead = (idx === 0 && p.isBullet) ? "• " : "";
@@ -496,8 +580,7 @@
           const xPx = tx[4], yPx = tx[5] - fhPx, wPx = Math.max(4, it.width * vp.scale);
           const fn = (it.fontName || "").toLowerCase();
           items.push({
-            str: it.str,
-            xPt: xPx / 1.5, yPt: yPx / 1.5, wPt: wPx / 1.5, fhPt: fhPx / 1.5,
+            str: it.str, xPt: xPx / 1.5, yPt: yPx / 1.5, wPt: wPx / 1.5, fhPt: fhPx / 1.5,
             fontPt: Math.max(7, Math.min(36, Math.round((fhPx / 1.5) * 10) / 10)),
             bold: /bold|black|heavy|semibold|demi/.test(fn),
             italic: /italic|oblique|slant/.test(fn),
