@@ -737,52 +737,35 @@
     function rectsOverlap(a, b) {
       const ax1 = Math.min(a[0], a[2]), ax2 = Math.max(a[0], a[2]);
       const ay1 = Math.min(a[1], a[3]), ay2 = Math.max(a[1], a[3]);
-      const pad = 12;
+      const pad = 16;
       return ax1 <= b.x2 + pad && ax2 >= b.x1 - pad && ay1 <= b.y2 + pad && ay2 >= b.y1 - pad;
     }
 
-    function scrubMailtoStrings(obj, context) {
-      const { PDFDict, PDFArray, PDFString, PDFHexString, PDFName } = PDFLib;
+    function hasMailto(obj, context) {
+      const { PDFDict, PDFArray, PDFString, PDFHexString } = PDFLib;
       const resolved = context.lookup(obj);
+      if (resolved instanceof PDFString || resolved instanceof PDFHexString) {
+        return /mailto:/i.test(resolved.decodeText());
+      }
       if (resolved instanceof PDFDict) {
-        for (const [k, v] of resolved.entries()) {
-          const keyName = k.toString();
-          const target = context.lookup(v);
-          if (target instanceof PDFString || target instanceof PDFHexString) {
-            const val = target.decodeText();
-            if (/mailto:/i.test(val)) {
-              if (keyName === "/URI") {
-                resolved.set(PDFName.of("URI"), PDFString.of(""));
-              } else {
-                resolved.set(k, PDFString.of(val.replace(/mailto:[^\s)"'>]+/gi, "")));
-              }
-            }
-          } else if (target instanceof PDFDict || target instanceof PDFArray) {
-            scrubMailtoStrings(target, context);
-          }
+        for (const [, v] of resolved.entries()) {
+          if (hasMailto(v, context)) return true;
         }
       } else if (resolved instanceof PDFArray) {
         for (let i = 0; i < resolved.size(); i++) {
-          const item = context.lookup(resolved.get(i));
-          if (item instanceof PDFString || item instanceof PDFHexString) {
-            const val = item.decodeText();
-            if (/mailto:/i.test(val)) {
-              resolved.set(i, PDFString.of(val.replace(/mailto:[^\s)"'>]+/gi, "")));
-            }
-          } else if (item instanceof PDFDict || item instanceof PDFArray) {
-            scrubMailtoStrings(item, context);
-          }
+          if (hasMailto(resolved.get(i), context)) return true;
         }
       }
+      return false;
     }
 
-    function stripPdfLinkAnnotations(doc, page, eraseBox) {
+    function stripPageLinksForEdits(doc, page, pageEraseBoxes) {
       const { PDFName, PDFArray, PDFDict, PDFRef } = PDFLib;
       const annotsKey = PDFName.of("Annots");
       const rawAnnots = page.node.lookup(annotsKey);
       if (!(rawAnnots instanceof PDFArray)) return;
 
-      const kept = [];
+      const kept = PDFArray.withContext(doc.context);
       for (let i = 0; i < rawAnnots.size(); i++) {
         const entry = rawAnnots.get(i);
         const annotDict = doc.context.lookup(entry);
@@ -793,6 +776,7 @@
 
         const subtype = annotDict.get(PDFName.of("Subtype"));
         const isLink = subtype && subtype.toString() === "/Link";
+        const containsMailto = hasMailto(annotDict, doc.context);
 
         const rectObj = annotDict.lookup(PDFName.of("Rect"));
         let hitErase = false;
@@ -801,12 +785,10 @@
             const n = doc.context.lookup(rectObj.get(idx));
             return typeof n?.asNumber === "function" ? n.asNumber() : 0;
           });
-          hitErase = eraseBox ? rectsOverlap(r, eraseBox) : false;
+          hitErase = pageEraseBoxes.some((box) => rectsOverlap(r, box));
         }
 
-        scrubMailtoStrings(annotDict, doc.context);
-
-        if (isLink && (hitErase || !eraseBox)) {
+        if ((isLink || containsMailto) && (hitErase || containsMailto)) {
           if (entry instanceof PDFRef) {
             doc.context.delete(entry);
           }
@@ -815,9 +797,8 @@
         kept.push(entry);
       }
 
-      if (kept.length > 0) {
-        const newArr = doc.context.obj(kept);
-        page.node.set(annotsKey, newArr);
+      if (kept.size() > 0) {
+        page.node.set(annotsKey, kept);
       } else {
         page.node.delete(annotsKey);
       }
@@ -975,13 +956,18 @@
         const p=pgs[e.pg-1]; if(!p)continue;
         if(e.type!=="add"){
           p.drawRectangle({x:e.ptX,y:e.ptY,width:e.ptW,height:e.ptH,color:rgb(1,1,1)});
-          stripPdfLinkAnnotations(d, p, { x1:e.ptX, y1:e.ptY, x2:e.ptX+e.ptW, y2:e.ptY+e.ptH });
         }
         if(e.type!=="er"){
           const f=await getF(e.family,e.bold,e.italic);
           p.drawText(sanitizePdfText(e.text),{x:e.ptX,y:e.ptY+2,size:e.fs||11,font:f,color:rgb(.06,.09,.16)});
         }
       }
+      pgs.forEach((p, idx) => {
+        const pgEraseBoxes = S.edits
+          .filter(x => x.pg === idx + 1 && x.type !== "add")
+          .map(x => ({ x1:x.ptX, y1:x.ptY, x2:x.ptX+x.ptW, y2:x.ptY+x.ptH }));
+        stripPageLinksForEdits(d, p, pgEraseBoxes);
+      });
       dl(await d.save(),(S.file?.name||"doc").replace(/\.[^.]+$/,"")+"-edited.pdf");
       toast("Downloaded edited PDF");
     });
