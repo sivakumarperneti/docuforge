@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DocuForge PDF Redactor</title>
+  <title>DocuForge PDF Editor</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
   <style>
@@ -11,115 +11,140 @@
     *{box-sizing:border-box}body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}
     header{padding:18px max(20px,calc((100vw - 1200px)/2));border-bottom:1px solid var(--line);background:var(--panel)}h1{font-size:21px;margin:0}header p{margin:4px 0 0;color:var(--muted);font-size:13px}
     main{max-width:1200px;margin:24px auto;padding:0 18px}.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px}
-    .toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.toolbar .spacer{flex:1}button,.upload{border:1px solid #3b4962;background:#1a263b;color:var(--text);padding:9px 14px;border-radius:9px;font:inherit;cursor:pointer}button:hover,.upload:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:not-allowed}.primary{background:#0369a1;border-color:#0284c7}.danger{border-color:#b91c1c;color:#fecaca}.upload input{display:none}.hint,#status{color:var(--muted);font-size:13px}.hint{margin:14px 0 0}#status{min-height:20px;margin:10px 0 0}.viewer{margin-top:16px;min-height:240px;overflow:auto;background:#202a3a;border-radius:10px;padding:18px;text-align:center}.empty{padding:70px 20px;color:var(--muted)}.page-wrap{position:relative;display:inline-block;vertical-align:top;line-height:0;box-shadow:0 5px 25px #0008;background:white}.page-wrap canvas{display:block}.overlay{position:absolute;inset:0;cursor:crosshair;touch-action:none}.redaction{position:absolute;background:#fff;border:2px solid #ef4444;opacity:.82;pointer-events:none}.redaction.active{border:3px solid #ff2020;opacity:.95}.footer{margin-top:10px;color:var(--muted);font-size:12px}.hidden{display:none!important}
+    .toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap}.toolbar .spacer{flex:1}button,.upload{border:1px solid #3b4962;background:#1a263b;color:var(--text);padding:9px 14px;border-radius:9px;font:inherit;cursor:pointer}button:hover,.upload:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:not-allowed}.primary{background:#0369a1;border-color:#0284c7}.danger{border-color:#b91c1c;color:#fecaca}.active{background:#075985;border-color:var(--blue)!important}.upload input{display:none}.hint,#status{color:var(--muted);font-size:13px}.hint{margin:14px 0 0}#status{min-height:20px;margin:10px 0 0}.viewer{margin-top:16px;min-height:240px;overflow:auto;background:#202a3a;border-radius:10px;padding:18px;text-align:center}.empty{padding:70px 20px;color:var(--muted)}.page-wrap{position:relative;display:inline-block;vertical-align:top;line-height:0;box-shadow:0 5px 25px #0008;background:white}.page-wrap canvas{display:block}.overlay{position:absolute;inset:0;touch-action:none}.overlay.redact-mode{cursor:crosshair}.redaction{position:absolute;background:#fff;border:2px solid #ef4444;opacity:.82;pointer-events:auto;cursor:pointer}.redaction.active{border:3px solid #ff2020;opacity:.95}.text-hit{position:absolute;color:transparent;cursor:text;line-height:1;white-space:pre;overflow:hidden;border:1px solid transparent;pointer-events:auto}.edit-mode .text-hit:hover{border-color:#0ea5e9;background:#38bdf822}.edit-mode{cursor:text}.footer{margin-top:10px;color:var(--muted);font-size:12px}
     @media(max-width:600px){main{padding:0 10px;margin:12px auto}.panel{padding:12px}.viewer{padding:8px}.toolbar button,.upload{padding:8px 10px;font-size:13px}}
   </style>
 </head>
 <body>
-  <header><h1>DocuForge PDF Redactor</h1><p>Mark content to redact, then export a flattened PDF with page links and annotations removed.</p></header>
+  <header><h1>DocuForge PDF Editor</h1><p>Redact content or replace text, then export a flattened PDF with hyperlinks removed.</p></header>
   <main><section class="panel">
     <div class="toolbar">
       <label class="upload">Open PDF<input id="file" type="file" accept="application/pdf,.pdf"></label>
       <button id="prev" disabled>← Previous</button><span id="pageInfo">No PDF loaded</span><button id="next" disabled>Next →</button>
-      <span class="spacer"></span><button id="undo" disabled>Undo</button><button id="remove" class="danger" disabled>Remove Selected</button><button id="save" class="primary" disabled>Download Redacted PDF</button>
+      <span class="spacer"></span><button id="modeRedact" disabled class="active">Redact Area</button><button id="modeText" disabled>Edit Text</button>
+      <button id="undo" disabled>Undo</button><button id="remove" class="danger" disabled>Remove Selected</button><button id="save" class="primary" disabled>Download Edited PDF</button>
     </div>
-    <p class="hint">Drag over the page to mark an area for redaction. Click a marked area to select it; use Undo or Remove Selected to change your marks. Export flattens every page into an image, permanently removing link annotations (including email links) and underlying selectable content.</p>
+    <p class="hint">Choose <b>Redact Area</b> and drag to cover content. Choose <b>Edit Text</b>, then click text to replace it; the export matches its font family and size as closely as possible. Export flattens pages to remove original text and links.</p>
     <div id="viewer" class="viewer"><div class="empty">Choose a PDF to get started.</div></div>
-    <p id="status" role="status" aria-live="polite">Ready.</p><div class="footer">Redaction is applied to the downloaded file. The original PDF is not modified.</div>
+    <p id="status" role="status" aria-live="polite">Ready.</p><div class="footer">Edits are applied to the downloaded copy. Original document is not modified.</div>
   </section></main>
 <script>
   pdfjsLib.GlobalWorkerOptions.workerSrc="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
   const $=id=>document.getElementById(id);
-  const state={bytes:null,fileName:"document.pdf",pdf:null,page:1,scale:1,boxes:[],history:[],selected:-1,drag:null,renderId:0};
+  const state={bytes:null,fileName:"document.pdf",pdf:null,page:1,scale:1,boxes:[],textEdits:[],history:[],selected:-1,drag:null,renderId:0,mode:"redact"};
   const setStatus=m=>{$("status").textContent=m};
-  const updateControls=()=>{
+  function updateControls(){
     const loaded=!!state.pdf;
     $("prev").disabled=!loaded||state.page<=1;$("next").disabled=!loaded||state.page>=state.pdf.numPages;
-    $("save").disabled=!loaded;$("undo").disabled=!state.history.length;
-    $("remove").disabled=state.selected<0;
+    $("save").disabled=!loaded;$("undo").disabled=!state.history.length;$("remove").disabled=state.selected<0;
+    $("modeRedact").disabled=!loaded;$("modeText").disabled=!loaded;
+    $("modeRedact").classList.toggle("active",state.mode==="redact");$("modeText").classList.toggle("active",state.mode==="text");
     $("pageInfo").textContent=loaded?`Page ${state.page} of ${state.pdf.numPages}`:"No PDF loaded";
+  }
+  const snapshot=()=>{state.history.push(JSON.stringify({boxes:state.boxes,textEdits:state.textEdits}));updateControls()};
+  const toRect=(vp,item)=>{
+    const tx=pdfjsLib.Util.transform(vp.transform,item.transform),h=Math.hypot(tx[2],tx[3])||12;
+    const x=tx[4],y=tx[5]-h,w=Math.max(2,item.width*vp.scale),height=Math.max(4,h*1.12);
+    const a=vp.convertToPdfPoint(x,y+height),b=vp.convertToPdfPoint(x+w,y);
+    return {x:Math.min(a[0],b[0]),y:Math.min(a[1],b[1]),w:Math.abs(b[0]-a[0]),h:Math.abs(b[1]-a[1]),fontSize:h/vp.scale,fontName:item.fontName||""};
   };
-  const snapshot=()=>{state.history.push(JSON.stringify(state.boxes));$("undo").disabled=false};
-  const intersects=(a,b)=>a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y;
-
+  function findInk(ctx,x,y,w,h){
+    try{const x0=Math.max(0,Math.floor(x)),y0=Math.max(0,Math.floor(y)),ww=Math.max(1,Math.min(ctx.canvas.width-x0,Math.ceil(w))),hh=Math.max(1,Math.min(ctx.canvas.height-y0,Math.ceil(h)));const d=ctx.getImageData(x0,y0,ww,hh).data;let r=0,g=0,b=0,n=0;
+      for(let yy=0;yy<hh;yy++)for(let xx=0;xx<ww;xx++){const i=(yy*ww+xx)*4;if(d[i]<205||d[i+1]<205||d[i+2]<205){r+=d[i];g+=d[i+1];b+=d[i+2];n++}}
+      if(n)return [Math.round(r/n),Math.round(g/n),Math.round(b/n)];
+    }catch(_){}return [25,35,55];
+  }
+  function canvasFont(edit,scale){
+    const name=(edit.fontName||"").toLowerCase(),family=name.includes("times")||name.includes("serif")?"serif":name.includes("courier")||name.includes("mono")?"monospace":"Arial, sans-serif";
+    const bold=/bold|black|heavy|semibold|demi/.test(name)?"bold ":"",italic=/italic|oblique|slant/.test(name)?"italic ":"";
+    return `${italic}${bold}${Math.max(1,edit.fontSize*scale)}px ${family}`;
+  }
+  function paintTextEdits(ctx,vp,pageNum){
+    for(const edit of state.textEdits.filter(e=>e.page===pageNum)){
+      const r=vp.convertToViewportRectangle([edit.x,edit.y,edit.x+edit.w,edit.y+edit.h]);
+      const x=Math.min(r[0],r[2]),y=Math.min(r[1],r[3]),w=Math.abs(r[2]-r[0]),h=Math.abs(r[3]-r[1]);
+      ctx.fillStyle="#fff";ctx.fillRect(x-1,y-1,w+2,h+2);ctx.font=canvasFont(edit,vp.scale);ctx.textBaseline="alphabetic";
+      const c=edit.color||[25,35,55];ctx.fillStyle=`rgb(${c[0]},${c[1]},${c[2]})`;
+      ctx.fillText(edit.text,x, y+h*.86);
+    }
+  }
   async function loadPdf(file){
     if(!file)return;
     if(file.type!=="application/pdf"&&!file.name.toLowerCase().endsWith(".pdf")){setStatus("Please choose a PDF file.");return;}
-    try{
-      setStatus("Loading PDF…");state.bytes=new Uint8Array(await file.arrayBuffer());
-      state.pdf=await pdfjsLib.getDocument({data:state.bytes.slice()}).promise;
-      state.fileName=file.name.replace(/\.pdf$/i,"")||"document";state.page=1;state.boxes=[];state.history=[];state.selected=-1;
-      await renderPage();setStatus(`Loaded ${file.name}. Drag on the page to mark content for redaction.`);
+    try{setStatus("Loading PDF…");state.bytes=new Uint8Array(await file.arrayBuffer());state.pdf=await pdfjsLib.getDocument({data:state.bytes.slice()}).promise;
+      state.fileName=file.name.replace(/\.pdf$/i,"")||"document";state.page=1;state.boxes=[];state.textEdits=[];state.history=[];state.selected=-1;state.mode="redact";
+      await renderPage();setStatus(`Loaded ${file.name}. Redact an area or select Edit Text to replace text.`);
     }catch(err){console.error(err);state.pdf=null;updateControls();setStatus(`Could not open this PDF: ${err.message||err}`);}
   }
-
   async function renderPage(){
-    if(!state.pdf)return;
-    const id=++state.renderId;updateControls();
+    if(!state.pdf)return;const id=++state.renderId;updateControls();
     const page=await state.pdf.getPage(state.page);if(id!==state.renderId)return;
-    const viewer=$("viewer"),base=page.getViewport({scale:1});
-    state.scale=Math.min(1.5,Math.max(.5,(viewer.clientWidth-36)/base.width));
-    const vp=page.getViewport({scale:state.scale});
-    const canvas=document.createElement("canvas");canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);
-    canvas.style.width=canvas.width+"px";canvas.style.height=canvas.height+"px";
-    const ctx=canvas.getContext("2d");
-    await page.render({canvasContext:ctx,viewport:vp}).promise;if(id!==state.renderId)return;
+    const viewer=$("viewer"),base=page.getViewport({scale:1});state.scale=Math.min(1.5,Math.max(.5,(viewer.clientWidth-36)/base.width));
+    const vp=page.getViewport({scale:state.scale}),canvas=document.createElement("canvas");canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);canvas.style.width=canvas.width+"px";canvas.style.height=canvas.height+"px";
+    const ctx=canvas.getContext("2d");await page.render({canvasContext:ctx,viewport:vp}).promise;if(id!==state.renderId)return;
+    paintTextEdits(ctx,vp,state.page);
     const wrap=document.createElement("div");wrap.className="page-wrap";wrap.style.width=canvas.width+"px";wrap.style.height=canvas.height+"px";wrap.append(canvas);
-    const overlay=document.createElement("div");overlay.className="overlay";overlay.setAttribute("aria-label","PDF page redaction area");wrap.append(overlay);
+    const overlay=document.createElement("div");overlay.className="overlay"+(state.mode==="text"?" edit-mode":" redact-mode");overlay.setAttribute("aria-label","PDF editing area");wrap.append(overlay);
+    const textContent=await page.getTextContent(),styles=textContent.styles||{};
+    if(state.mode==="text"){
+      for(let i=0;i<textContent.items.length;i++){
+        const item=textContent.items[i];if(!item.str||!item.str.trim()||!item.transform)continue;
+        const tx=pdfjsLib.Util.transform(vp.transform,item.transform),fh=Math.hypot(tx[2],tx[3])||12,x=tx[4],y=tx[5]-fh,w=Math.max(4,item.width*vp.scale),h=Math.max(5,fh*1.18);
+        const hit=document.createElement("div");hit.className="text-hit";hit.textContent=item.str;hit.title=`Click to edit: ${item.str}`;
+        hit.style.left=x+"px";hit.style.top=y+"px";hit.style.width=w+"px";hit.style.height=h+"px";hit.style.fontSize=fh+"px";
+        hit.addEventListener("pointerdown",e=>{e.preventDefault();e.stopPropagation();
+          const old=state.textEdits.find(ed=>ed.page===state.page&&ed.itemIndex===i)?.text||item.str;
+          const replacement=prompt("Replace this text:",old);if(replacement===null||replacement===old)return;
+          const r=toRect(vp,item),ink=findInk(ctx,x,y,w,h),existing=state.textEdits.findIndex(ed=>ed.page===state.page&&ed.itemIndex===i);
+          snapshot();const edit={page:state.page,itemIndex:i,text:replacement,...r,color:ink,fontSize:styles[item.fontName]?.ascent?Math.max(1,r.fontSize):r.fontSize};
+          if(existing>=0)state.textEdits[existing]=edit;else state.textEdits.push(edit);
+          renderPage();setStatus("Text replaced. Download Edited PDF to save the change.");
+        });overlay.append(hit);
+      }
+    }
     for(let i=0;i<state.boxes.length;i++)if(state.boxes[i].page===state.page){
-      const b=state.boxes[i],r=vp.convertToViewportRectangle([b.x,b.y,b.x+b.w,b.y+b.h]);
-      const mark=document.createElement("div");mark.className="redaction"+(i===state.selected?" active":"");
-      mark.style.left=Math.min(r[0],r[2])+"px";mark.style.top=Math.min(r[1],r[3])+"px";mark.style.width=Math.abs(r[2]-r[0])+"px";mark.style.height=Math.abs(r[3]-r[1])+"px";
+      const b=state.boxes[i],r=vp.convertToViewportRectangle([b.x,b.y,b.x+b.w,b.y+b.h]),mark=document.createElement("div");
+      mark.className="redaction"+(i===state.selected?" active":"");mark.style.left=Math.min(r[0],r[2])+"px";mark.style.top=Math.min(r[1],r[3])+"px";mark.style.width=Math.abs(r[2]-r[0])+"px";mark.style.height=Math.abs(r[3]-r[1])+"px";
       mark.title="Click to select this redaction";mark.addEventListener("pointerdown",e=>{e.stopPropagation();state.selected=i;renderPage()});wrap.append(mark);
     }
     overlay.addEventListener("pointerdown",e=>{
-      if(e.button!==0)return;e.preventDefault();const r=overlay.getBoundingClientRect();
+      if(state.mode!=="redact"||e.button!==0)return;e.preventDefault();const r=overlay.getBoundingClientRect();
       state.drag={x0:e.clientX-r.left,y0:e.clientY-r.top,x:e.clientX-r.left,y:e.clientY-r.top};
-      const mark=document.createElement("div");mark.className="redaction active";mark.style.left=state.drag.x0+"px";mark.style.top=state.drag.y0+"px";overlay.append(mark);state.drag.mark=mark;overlay.setPointerCapture(e.pointerId);
+      const mark=document.createElement("div");mark.className="redaction active";mark.style.left=state.drag.x0+"px";mark.style.top=state.drag.y0+"px";mark.style.width="0px";mark.style.height="0px";mark.style.pointerEvents="none";overlay.append(mark);state.drag.mark=mark;overlay.setPointerCapture(e.pointerId);
     });
     overlay.addEventListener("pointermove",e=>{if(!state.drag)return;const r=overlay.getBoundingClientRect(),d=state.drag;d.x=e.clientX-r.left;d.y=e.clientY-r.top;
       d.mark.style.left=Math.min(d.x0,d.x)+"px";d.mark.style.top=Math.min(d.y0,d.y)+"px";d.mark.style.width=Math.abs(d.x-d.x0)+"px";d.mark.style.height=Math.abs(d.y-d.y0)+"px";
     });
     overlay.addEventListener("pointerup",e=>{
       if(!state.drag)return;const d=state.drag;state.drag=null;const x=Math.min(d.x0,d.x),y=Math.min(d.y0,d.y),w=Math.abs(d.x-d.x0),h=Math.abs(d.y-d.y0);
-      if(w<5||h<5){d.mark.remove();return;}
-      const a=vp.convertToPdfPoint(x,y+h),b=vp.convertToPdfPoint(x+w,y);
+      if(w<5||h<5){d.mark.remove();return;}const a=vp.convertToPdfPoint(x,y+h),b=vp.convertToPdfPoint(x+w,y);
       snapshot();state.boxes.push({page:state.page,x:Math.min(a[0],b[0]),y:Math.min(a[1],b[1]),w:Math.abs(b[0]-a[0]),h:Math.abs(b[1]-a[1])});
-      state.selected=state.boxes.length-1;renderPage();setStatus("Redaction area marked. Export to permanently remove its content and links.");
+      state.selected=state.boxes.length-1;renderPage();setStatus("Redaction area marked. Export to permanently cover it and remove page links.");
     });
     viewer.replaceChildren(wrap);updateControls();
   }
-
   $("file").addEventListener("change",e=>loadPdf(e.target.files?.[0]));
   $("prev").addEventListener("click",()=>{if(state.page>1){state.page--;state.selected=-1;renderPage()}});
   $("next").addEventListener("click",()=>{if(state.page<state.pdf.numPages){state.page++;state.selected=-1;renderPage()}});
-  $("undo").addEventListener("click",()=>{const old=state.history.pop();if(old===undefined)return;state.boxes=JSON.parse(old);state.selected=-1;renderPage();setStatus("Last redaction mark undone.")});
+  $("modeRedact").addEventListener("click",()=>{state.mode="redact";state.selected=-1;renderPage()});
+  $("modeText").addEventListener("click",()=>{state.mode="text";state.selected=-1;renderPage();setStatus("Click the text you want to replace.")});
+  $("undo").addEventListener("click",()=>{const old=state.history.pop();if(old===undefined)return;const parsed=JSON.parse(old);state.boxes=parsed.boxes;state.textEdits=parsed.textEdits;state.selected=-1;renderPage();setStatus("Last edit undone.")});
   $("remove").addEventListener("click",()=>{if(state.selected<0)return;snapshot();state.boxes.splice(state.selected,1);state.selected=-1;renderPage();setStatus("Selected redaction mark removed.")});
   window.addEventListener("resize",()=>{if(state.pdf)renderPage()});
-
   $("save").addEventListener("click",async()=>{
-    if(!state.pdf)return;
-    const button=$("save");button.disabled=true;setStatus("Creating flattened PDF… This may take a little while.");
-    try{
-      const out=await PDFLib.PDFDocument.create();
+    if(!state.pdf)return;const button=$("save");button.disabled=true;setStatus("Creating flattened PDF… This may take a little while.");
+    try{const out=await PDFLib.PDFDocument.create();
       for(let n=1;n<=state.pdf.numPages;n++){
-        setStatus(`Flattening page ${n} of ${state.pdf.numPages}…`);
-        const page=await state.pdf.getPage(n);const base=page.getViewport({scale:1});
-        const scale=Math.min(2.5,3200/Math.max(base.width,base.height));const vp=page.getViewport({scale});
-        const canvas=document.createElement("canvas");canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);
-        const ctx=canvas.getContext("2d",{alpha:false});ctx.fillStyle="#fff";ctx.fillRect(0,0,canvas.width,canvas.height);
+        setStatus(`Applying edits to page ${n} of ${state.pdf.numPages}…`);const page=await state.pdf.getPage(n),base=page.getViewport({scale:1}),scale=Math.min(2.5,3200/Math.max(base.width,base.height)),vp=page.getViewport({scale});
+        const canvas=document.createElement("canvas");canvas.width=Math.ceil(vp.width);canvas.height=Math.ceil(vp.height);const ctx=canvas.getContext("2d",{alpha:false});ctx.fillStyle="#fff";ctx.fillRect(0,0,canvas.width,canvas.height);
         await page.render({canvasContext:ctx,viewport:vp}).promise;
-        for(const b of state.boxes.filter(box=>box.page===n)){
-          const r=vp.convertToViewportRectangle([b.x,b.y,b.x+b.w,b.y+b.h]);
-          ctx.fillStyle="#fff";ctx.fillRect(Math.floor(Math.min(r[0],r[2])),Math.floor(Math.min(r[1],r[3])),Math.ceil(Math.abs(r[2]-r[0])),Math.ceil(Math.abs(r[3]-r[1])));
-        }
+        for(const b of state.boxes.filter(box=>box.page===n)){const r=vp.convertToViewportRectangle([b.x,b.y,b.x+b.w,b.y+b.h]);ctx.fillStyle="#fff";ctx.fillRect(Math.floor(Math.min(r[0],r[2])),Math.floor(Math.min(r[1],r[3])),Math.ceil(Math.abs(r[2]-r[0])),Math.ceil(Math.abs(r[3]-r[1])))}
+        paintTextEdits(ctx,vp,n);
         const blob=await new Promise((resolve,reject)=>canvas.toBlob(v=>v?resolve(v):reject(new Error("Could not render a PDF page image.")),"image/png"));
-        const image=await out.embedPng(await blob.arrayBuffer());const outPage=out.addPage([canvas.width/scale,canvas.height/scale]);
-        outPage.drawImage(image,{x:0,y:0,width:canvas.width/scale,height:canvas.height/scale});canvas.width=canvas.height=1;
+        const image=await out.embedPng(await blob.arrayBuffer()),outPage=out.addPage([canvas.width/scale,canvas.height/scale]);outPage.drawImage(image,{x:0,y:0,width:canvas.width/scale,height:canvas.height/scale});canvas.width=canvas.height=1;
       }
-      const bytes=await out.save(),url=URL.createObjectURL(new Blob([bytes],{type:"application/pdf"})),a=document.createElement("a");
-      a.href=url;a.download=state.fileName+"-redacted.pdf";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
-      setStatus("Redacted PDF downloaded. Pages are flattened; original hyperlinks, annotations, and selectable text are not present.");
+      const bytes=await out.save(),url=URL.createObjectURL(new Blob([bytes],{type:"application/pdf"})),a=document.createElement("a");a.href=url;a.download=state.fileName+"-edited.pdf";document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      setStatus("Edited PDF downloaded. Pages are flattened; original hyperlinks, annotations, and selectable text are removed.");
     }catch(err){console.error(err);setStatus(`Could not create the PDF: ${err.message||err}`)}finally{button.disabled=false;updateControls()}
   });
 </script>
