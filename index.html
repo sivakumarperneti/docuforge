@@ -735,59 +735,89 @@
     }
 
     function rectsOverlap(a, b) {
-      // a = [x1, y1, x2, y2], b = { x1, y1, x2, y2 }
       const ax1 = Math.min(a[0], a[2]), ax2 = Math.max(a[0], a[2]);
       const ay1 = Math.min(a[1], a[3]), ay2 = Math.max(a[1], a[3]);
-      return ax1 <= b.x2 + 6 && ax2 >= b.x1 - 6 && ay1 <= b.y2 + 6 && ay2 >= b.y1 - 6;
+      const pad = 12;
+      return ax1 <= b.x2 + pad && ax2 >= b.x1 - pad && ay1 <= b.y2 + pad && ay2 >= b.y1 - pad;
+    }
+
+    function scrubMailtoStrings(obj, context) {
+      const { PDFDict, PDFArray, PDFString, PDFHexString, PDFName } = PDFLib;
+      const resolved = context.lookup(obj);
+      if (resolved instanceof PDFDict) {
+        for (const [k, v] of resolved.entries()) {
+          const keyName = k.toString();
+          const target = context.lookup(v);
+          if (target instanceof PDFString || target instanceof PDFHexString) {
+            const val = target.decodeText();
+            if (/mailto:/i.test(val)) {
+              if (keyName === "/URI") {
+                resolved.set(PDFName.of("URI"), PDFString.of(""));
+              } else {
+                resolved.set(k, PDFString.of(val.replace(/mailto:[^\s)"'>]+/gi, "")));
+              }
+            }
+          } else if (target instanceof PDFDict || target instanceof PDFArray) {
+            scrubMailtoStrings(target, context);
+          }
+        }
+      } else if (resolved instanceof PDFArray) {
+        for (let i = 0; i < resolved.size(); i++) {
+          const item = context.lookup(resolved.get(i));
+          if (item instanceof PDFString || item instanceof PDFHexString) {
+            const val = item.decodeText();
+            if (/mailto:/i.test(val)) {
+              resolved.set(i, PDFString.of(val.replace(/mailto:[^\s)"'>]+/gi, "")));
+            }
+          } else if (item instanceof PDFDict || item instanceof PDFArray) {
+            scrubMailtoStrings(item, context);
+          }
+        }
+      }
     }
 
     function stripPdfLinkAnnotations(doc, page, eraseBox) {
-      const { PDFName, PDFArray, PDFDict, PDFString, PDFHexString } = PDFLib;
+      const { PDFName, PDFArray, PDFDict, PDFRef } = PDFLib;
       const annotsKey = PDFName.of("Annots");
       const rawAnnots = page.node.lookup(annotsKey);
       if (!(rawAnnots instanceof PDFArray)) return;
 
       const kept = [];
       for (let i = 0; i < rawAnnots.size(); i++) {
-        const refOrDict = rawAnnots.get(i);
-        const annotDict = doc.context.lookup(refOrDict);
-        if (!(annotDict instanceof PDFDict)) { kept.push(refOrDict); continue; }
+        const entry = rawAnnots.get(i);
+        const annotDict = doc.context.lookup(entry);
+        if (!(annotDict instanceof PDFDict)) {
+          kept.push(entry);
+          continue;
+        }
 
         const subtype = annotDict.get(PDFName.of("Subtype"));
         const isLink = subtype && subtype.toString() === "/Link";
 
-        let uriText = "";
-        const actionObj = annotDict.lookup(PDFName.of("A"));
-        if (actionObj instanceof PDFDict) {
-          const uriVal = actionObj.get(PDFName.of("URI"));
-          if (uriVal instanceof PDFString || uriVal instanceof PDFHexString) {
-            uriText = uriVal.decodeText();
-          }
-        }
-
         const rectObj = annotDict.lookup(PDFName.of("Rect"));
         let hitErase = false;
         if (rectObj instanceof PDFArray && rectObj.size() === 4) {
-          const r = [0, 1, 2, 3].map(idx => {
+          const r = [0, 1, 2, 3].map((idx) => {
             const n = doc.context.lookup(rectObj.get(idx));
             return typeof n?.asNumber === "function" ? n.asNumber() : 0;
           });
-          hitErase = rectsOverlap(r, eraseBox);
+          hitErase = eraseBox ? rectsOverlap(r, eraseBox) : false;
         }
 
-        const isMailtoInErased = /mailto:/i.test(uriText) && (hitErase || !eraseBox);
-        if (isLink && (hitErase || isMailtoInErased)) {
-          // Completely remove the link annotation object from the document context
-          if (refOrDict && typeof refOrDict.tag === "string") {
-            doc.context.delete(refOrDict);
+        scrubMailtoStrings(annotDict, doc.context);
+
+        if (isLink && (hitErase || !eraseBox)) {
+          if (entry instanceof PDFRef) {
+            doc.context.delete(entry);
           }
           continue;
         }
-        kept.push(refOrDict);
+        kept.push(entry);
       }
 
       if (kept.length > 0) {
-        page.node.set(annotsKey, doc.context.obj(kept));
+        const newArr = doc.context.obj(kept);
+        page.node.set(annotsKey, newArr);
       } else {
         page.node.delete(annotsKey);
       }
