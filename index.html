@@ -178,10 +178,9 @@
       return list;
     }
 
-    function wrapRunsToLines(runs, baseSize, maxW, getFont, fallbackStyle) {
+    function wrapRunsToLines(runs, baseSize, maxW) {
       const lines = [[]];
       let curW = 0;
-
       const pushTok = (txt, st, forceNL = false) => {
         if (forceNL) { lines.push([]); curW = 0; return; }
         const clean = sanitizePdfText(txt);
@@ -195,8 +194,7 @@
           curW += w;
         }
       };
-
-      return { lines, pushTok, baseSize, getFont, fallbackStyle };
+      return { lines, pushTok };
     }
 
     async function buildFormattedPdf(blocks) {
@@ -224,24 +222,20 @@
           }
           const scaleSum = colWidths.reduce((a, b) => a + b, 0);
           const normWidths = colWidths.map(w => (w / scaleSum) * fullMaxW);
-
           const padX = 7, padY = 5;
+
           for (const row of blk.rows) {
             const cellLayouts = [];
             let maxCellH = 22;
-
             for (let c = 0; c < colCount; c++) {
               const cell = row.cells[c] || { runs: [], isHeader: false };
               const cellW = normWidths[c];
               const innerW = Math.max(20, cellW - padX * 2);
-              const { lines, pushTok } = wrapRunsToLines(cell.runs, 10.5, innerW, getFont, {
-                size: 10.5, bold: cell.isHeader, italic: false, family: "Helvetica", color: [0.08, 0.1, 0.15]
-              });
+              const { lines, pushTok } = wrapRunsToLines(cell.runs, 10.5, innerW);
               for (const r of cell.runs) {
                 if (r.breakLine) { pushTok("", r, true); continue; }
                 const fSize = Math.max(7, Math.min(36, r.size || 10.5));
-                const isB = (r.bold ?? cell.isHeader);
-                const font = await getFont(r.family || "Helvetica", isB, !!r.italic);
+                const font = await getFont(r.family || "Helvetica", r.bold ?? cell.isHeader, !!r.italic);
                 pushTok(r.text, { size: fSize, _font: font, color: r.color || [0.08, 0.1, 0.15] }, false);
               }
               let h = padY * 2;
@@ -253,25 +247,16 @@
               maxCellH = Math.max(maxCellH, h);
               cellLayouts.push({ lines, lineHeights, isHeader: cell.isHeader });
             }
-
             ensureSpace(maxCellH + 2);
-            const rowTopY = y;
-            const rowBottomY = y - maxCellH;
-
+            const rowTopY = y, rowBottomY = y - maxCellH;
             let curX = marginX;
             for (let c = 0; c < colCount; c++) {
-              const cellW = normWidths[c];
-              const cl = cellLayouts[c];
+              const cellW = normWidths[c], cl = cellLayouts[c];
               page.drawRectangle({
-                x: curX,
-                y: rowBottomY,
-                width: cellW,
-                height: maxCellH,
+                x: curX, y: rowBottomY, width: cellW, height: maxCellH,
                 color: cl.isHeader ? rgb(0.94, 0.96, 0.99) : rgb(1, 1, 1),
-                borderColor: rgb(0.75, 0.78, 0.84),
-                borderWidth: 0.75
+                borderColor: rgb(0.75, 0.78, 0.84), borderWidth: 0.75
               });
-
               let textY = rowTopY - padY - 10;
               cl.lines.forEach((ln, idx) => {
                 let drawX = curX + padX;
@@ -281,12 +266,10 @@
                 }
                 textY -= cl.lineHeights[idx];
               });
-
               curX += cellW;
             }
             y = rowBottomY;
           }
-
           y -= Math.max(2, blk.afterPt ?? 8);
           continue;
         }
@@ -296,9 +279,7 @@
         const baseSize = Math.max(7, Math.min(36, blk.size || 11));
         const indentX = marginX + (blk.indentPt || 0);
         const maxW = pageW - marginX - indentX;
-        const { lines, pushTok } = wrapRunsToLines(blk.runs, baseSize, maxW, getFont, {
-          size: baseSize, bold: blk.bold, italic: blk.italic, family: blk.family, color: blk.color
-        });
+        const { lines, pushTok } = wrapRunsToLines(blk.runs, baseSize, maxW);
 
         for (const r of blk.runs) {
           if (r.breakLine) { pushTok("", r, true); continue; }
@@ -374,20 +355,13 @@
           });
           rows.push({ cells });
         }
-        // Give first column a sensible default width for 2-column key/value tables (like Criteria | Details)
-        const colWidthsPt = maxCols === 2 ? [155, 350] : null;
-        return { type: "table", rows, colWidthsPt, beforePt: 4, afterPt: 8 };
+        return { type: "table", rows, colWidthsPt: maxCols === 2 ? [155, 350] : null, beforePt: 4, afterPt: 8 };
       }
 
       function walkBlocks(node, listCtx) {
         if (node.nodeType !== Node.ELEMENT_NODE) return;
         const tag = node.tagName.toUpperCase();
-
-        if (tag === "TABLE") {
-          blocks.push(parseTableBlock(node));
-          return;
-        }
-
+        if (tag === "TABLE") { blocks.push(parseTableBlock(node)); return; }
         if (tag === "UL" || tag === "OL") {
           const nextCtx = { type: tag === "OL" ? "ol" : "ul", depth: (listCtx?.depth || 0) + 1, index: 0 };
           for (const ch of node.childNodes) walkBlocks(ch, nextCtx);
@@ -433,7 +407,6 @@
       }));
     }
 
-    // --- WORD-SAFE DOCX & DOC RECONSTRUCTION FROM PDF ---
     function samplePixelHex(ctx, x, y, w, h) {
       try {
         const sx = Math.max(0, Math.min(ctx.canvas.width - 1, Math.round(x + Math.min(w, 6))));
@@ -451,8 +424,7 @@
 
     function detectTwoColumnGutter(items, pageW) {
       if (items.length < 8) return null;
-      const startX = Math.round(pageW * 0.35);
-      const endX = Math.round(pageW * 0.78);
+      const startX = Math.round(pageW * 0.35), endX = Math.round(pageW * 0.78);
       let bestGutterX = null, bestFreeRatio = 0;
       for (let gx = startX; gx <= endX; gx += 4) {
         const overlapping = items.filter(it => it.xPt < (gx + 11) && (it.xPt + it.wPt) > (gx - 11));
@@ -460,8 +432,7 @@
         const leftCount = items.filter(it => (it.xPt + it.wPt * 0.5) < gx).length;
         const rightCount = items.filter(it => (it.xPt + it.wPt * 0.5) >= gx).length;
         if (leftCount >= 4 && rightCount >= 3 && freeRatio >= 0.94 && freeRatio > bestFreeRatio) {
-          bestFreeRatio = freeRatio;
-          bestGutterX = gx;
+          bestFreeRatio = freeRatio; bestGutterX = gx;
         }
       }
       return bestGutterX;
@@ -483,8 +454,7 @@
         let matched = null;
         for (let k = lines.length - 1; k >= Math.max(0, lines.length - 4); k--) {
           const cand = lines[k];
-          const tol = Math.max(4.5, Math.max(cand.fhPt, it.fhPt) * 0.62);
-          if (Math.abs(it.yPt - cand.yPt) <= tol) { matched = cand; break; }
+          if (Math.abs(it.yPt - cand.yPt) <= Math.max(4.5, Math.max(cand.fhPt, it.fhPt) * 0.62)) { matched = cand; break; }
         }
         if (matched) { matched.items.push(it); matched.fhPt = Math.max(matched.fhPt, it.fhPt); }
         else { lines.push({ yPt: it.yPt, fhPt: it.fhPt, items: [it] }); }
@@ -498,9 +468,8 @@
         for (let j = 0; j < ln.items.length; j++) {
           const cur = ln.items[j], prev = ln.items[j - 1];
           let txt = cur.str;
-          if (prev) {
-            const gap = cur.xPt - (prev.xPt + prev.wPt);
-            if (gap > cur.fhPt * 0.28 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) txt = " " + txt;
+          if (prev && (cur.xPt - (prev.xPt + prev.wPt)) > cur.fhPt * 0.28 && !prev.str.endsWith(" ") && !txt.startsWith(" ")) {
+            txt = " " + txt;
           }
           const lastR = runs[runs.length - 1];
           if (lastR && lastR.bold===cur.bold && lastR.italic===cur.italic && lastR.fontPt===cur.fontPt && lastR.family===cur.family && lastR.colorHex===cur.colorHex) {
@@ -608,24 +577,20 @@
       }
 
       if (!bodyParts.length) bodyParts.push(`<w:p><w:r><w:t></w:t></w:r></w:p>`);
-
       const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>${bodyParts.join("")}<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="720" w:right="720" w:bottom="720" w:left="720"/></w:sectPr></w:body>
 </w:document>`;
-
       const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
 </Types>`;
-
       const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>`;
-
       const zip = new JSZip();
       zip.file("[Content_Types].xml", contentTypesXml);
       zip.file("_rels/.rels", relsXml);
@@ -766,7 +731,66 @@
       S.selected = null;
       $("delSelBtn").disabled = true;
       render();
-      toast("Removed selected content");
+      toast("Removed selected content & link");
+    }
+
+    function rectsOverlap(a, b) {
+      // a = [x1, y1, x2, y2], b = { x1, y1, x2, y2 }
+      const ax1 = Math.min(a[0], a[2]), ax2 = Math.max(a[0], a[2]);
+      const ay1 = Math.min(a[1], a[3]), ay2 = Math.max(a[1], a[3]);
+      return ax1 <= b.x2 + 6 && ax2 >= b.x1 - 6 && ay1 <= b.y2 + 6 && ay2 >= b.y1 - 6;
+    }
+
+    function stripPdfLinkAnnotations(doc, page, eraseBox) {
+      const { PDFName, PDFArray, PDFDict, PDFString, PDFHexString } = PDFLib;
+      const annotsKey = PDFName.of("Annots");
+      const rawAnnots = page.node.lookup(annotsKey);
+      if (!(rawAnnots instanceof PDFArray)) return;
+
+      const kept = [];
+      for (let i = 0; i < rawAnnots.size(); i++) {
+        const refOrDict = rawAnnots.get(i);
+        const annotDict = doc.context.lookup(refOrDict);
+        if (!(annotDict instanceof PDFDict)) { kept.push(refOrDict); continue; }
+
+        const subtype = annotDict.get(PDFName.of("Subtype"));
+        const isLink = subtype && subtype.toString() === "/Link";
+
+        let uriText = "";
+        const actionObj = annotDict.lookup(PDFName.of("A"));
+        if (actionObj instanceof PDFDict) {
+          const uriVal = actionObj.get(PDFName.of("URI"));
+          if (uriVal instanceof PDFString || uriVal instanceof PDFHexString) {
+            uriText = uriVal.decodeText();
+          }
+        }
+
+        const rectObj = annotDict.lookup(PDFName.of("Rect"));
+        let hitErase = false;
+        if (rectObj instanceof PDFArray && rectObj.size() === 4) {
+          const r = [0, 1, 2, 3].map(idx => {
+            const n = doc.context.lookup(rectObj.get(idx));
+            return typeof n?.asNumber === "function" ? n.asNumber() : 0;
+          });
+          hitErase = rectsOverlap(r, eraseBox);
+        }
+
+        const isMailtoInErased = /mailto:/i.test(uriText) && (hitErase || !eraseBox);
+        if (isLink && (hitErase || isMailtoInErased)) {
+          // Completely remove the link annotation object from the document context
+          if (refOrDict && typeof refOrDict.tag === "string") {
+            doc.context.delete(refOrDict);
+          }
+          continue;
+        }
+        kept.push(refOrDict);
+      }
+
+      if (kept.length > 0) {
+        page.node.set(annotsKey, doc.context.obj(kept));
+      } else {
+        page.node.delete(annotsKey);
+      }
     }
 
     async function render() {
@@ -812,6 +836,7 @@
         const d = document.createElement("div"); d.className="sp";
         d.style.cssText=`left:${l}px;top:${t}px;width:${w}px;height:${h}px`; d.title=it.str;
         d.addEventListener("click",ev=>{
+          ev.preventDefault();
           ev.stopPropagation();
           if (S.tool==="select") selectBox(ptX, ptY, ptW, ptH, it.str.slice(0,30));
           else if (S.tool==="edit") openEd(l,t,it.str,ptX,ptY,ptW,ptH,st);
@@ -850,10 +875,11 @@
         selectBox(ptX, ptY, ptW, ptH, "Custom selection");
       } else {
         push(); S.edits.push({pg:S.pg,type:"er",ptX,ptY,ptW,ptH});
-        render(); toast("Erased area");
+        render(); toast("Erased area & link");
       }
     });
     $("layer").addEventListener("click",e=>{
+      e.preventDefault();
       if (S.tool!=="add"||!S.vp||e.target!==$("layer")) return;
       const r=$("layer").getBoundingClientRect(), pt=S.vp.convertToPdfPoint(e.clientX-r.left,e.clientY-r.top+14), txt=prompt("Text to add:");
       if (!txt) return;
@@ -917,7 +943,10 @@
       const getF=async(fam,b,i)=>{const k=`${fam}|${b?1:0}|${i?1:0}`;if(!cache[k])cache[k]=await d.embedFont(pickStandardFont(fam,b,i));return cache[k];};
       for(const e of S.edits){
         const p=pgs[e.pg-1]; if(!p)continue;
-        if(e.type!=="add")p.drawRectangle({x:e.ptX,y:e.ptY,width:e.ptW,height:e.ptH,color:rgb(1,1,1)});
+        if(e.type!=="add"){
+          p.drawRectangle({x:e.ptX,y:e.ptY,width:e.ptW,height:e.ptH,color:rgb(1,1,1)});
+          stripPdfLinkAnnotations(d, p, { x1:e.ptX, y1:e.ptY, x2:e.ptX+e.ptW, y2:e.ptY+e.ptH });
+        }
         if(e.type!=="er"){
           const f=await getF(e.family,e.bold,e.italic);
           p.drawText(sanitizePdfText(e.text),{x:e.ptX,y:e.ptY+2,size:e.fs||11,font:f,color:rgb(.06,.09,.16)});
